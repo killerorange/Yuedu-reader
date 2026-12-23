@@ -68,44 +68,81 @@ struct TextConversionTests {
         defer { ReplaceRuleStore.shared.delete(id: rule.id) }
 
         let body = "学习国语。"
-        let builder = TXTLazyAttributedStringBuilder(
-            text: body,
-            chapterIndexes: [
-                TXTChapterIndex(
-                    index: 0,
-                    title: "第一章 国语",
-                    contentRange: NSRange(location: 0, length: (body as NSString).length)
-                )
-            ]
-        )
+        let chapters = TXTBookChapters(text: body, chapterIndexes: [
+            TXTChapterIndex(
+                index: 0,
+                title: "第一章 国语",
+                contentRange: NSRange(location: 0, length: (body as NSString).length)
+            )
+        ])
         var settings = Self.settings()
         settings.textConversion = .toTraditional
 
-        let result = try await builder.buildChapter(
-            at: 0,
-            settings: settings,
-            themeTextColor: .black,
-            themeBackgroundColor: .white
-        )
-        let text = result.attributedString.string
+        // As the reader lays a TXT chapter out: its adapter writes the converted, replaced text.
+        let adapter = TXTBrowserLayoutResourceAdapter(chapters: chapters)
+        let engine = BrowserLayoutPageEngine(resource: adapter, settings: settings, mode: .browserAuto)
+        adapter.settings = { [weak engine] in engine?.renderSettings }
+        defer { engine.cancelPendingWork() }
+        await engine.start(renderSize: CGSize(width: 320, height: 480), bookId: UUID().uuidString)
+        let text = try #require(engine.chapterText(forSpine: 0))
 
         #expect(text.contains("研讀國語。"))
         // 標題和正文都不能留下簡體的「国」。
         #expect(!text.contains("国"))
     }
 
-    @Test("HTML-rendered chapters (EPUB, online, Markdown) convert their text")
+    @Test("chapters on the browser engine (EPUB) lay out their converted text")
     @MainActor
-    func nodeRendererConvertsText() async {
-        var settings = Self.settings()
-        settings.textConversion = .toTraditional
-        let renderer = NodeAttributedStringRenderer(
-            config: NodeAttributedStringRenderer.Config(from: settings, textColor: .black, renderWidth: 320)
+    func browserEngineConvertsText() async throws {
+        var settings = ReaderRenderSettings(
+            theme: "paper", textColor: .black, backgroundColor: .white,
+            fontSize: 20, lineHeightMultiple: 1.4, lineSpacing: 0,
+            paragraphSpacing: 0, letterSpacing: 0, marginH: 0, marginV: 0,
+            footerHeight: 0, contentInsets: .zero
         )
+        settings.textConversion = .toTraditional
+        let resource = MockBrowserLayoutResource(chapters: [.init(
+            title: "Test", href: "chapter0.xhtml", html: "<p>学习<b>国</b>语</p>", css: ["body,p { margin: 0; padding: 0; }"]
+        )])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let engine = BrowserLayoutPageEngine(resource: resource, settings: settings, mode: .browserAuto)
+        await engine.start(renderSize: CGSize(width: 240, height: 500), bookId: "browser-text-conversion")
+        #expect(engine.choice(for: 0)?.isBrowser == true)
+        let text = try #require(engine.chapterText(forSpine: 0))
+        #expect(text.contains("學習國語"))
+        #expect(!text.contains("学"))
+    }
 
-        let rendered = await renderer.render([.paragraph([.text("学习国语")], style: .body)])
+    /// A 繁簡 change on an open book is a layout change (`ReaderRenderRefresh`): the reader
+    /// hands the engine the new settings and relays out. The chapter's evaluation was made
+    /// without a conversion and must not be reused for one.
+    @Test("changing 繁簡 on an open book lays the browser engine's chapter out again converted")
+    @MainActor
+    func browserEngineConvertsTextAfterASettingsChange() async throws {
+        var settings = ReaderRenderSettings(
+            theme: "paper", textColor: .black, backgroundColor: .white,
+            fontSize: 20, lineHeightMultiple: 1.4, lineSpacing: 0,
+            paragraphSpacing: 0, letterSpacing: 0, marginH: 0, marginV: 0,
+            footerHeight: 0, contentInsets: .zero
+        )
+        let resource = MockBrowserLayoutResource(chapters: [.init(
+            title: "Test", href: "chapter0.xhtml", html: "<p>学习<b>国</b>语</p>", css: ["body,p { margin: 0; padding: 0; }"]
+        )])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let engine = BrowserLayoutPageEngine(resource: resource, settings: settings, mode: .browserAuto)
+        let size = CGSize(width: 240, height: 500)
+        await engine.start(renderSize: size, bookId: "browser-text-conversion-change")
+        #expect(try #require(engine.chapterText(forSpine: 0)).contains("学习国语"))
 
-        #expect(rendered.string.contains("學習國語"))
+        settings.textConversion = .toTraditional
+        engine.updateRenderSettings(settings)
+        await engine.invalidateLayout(newSize: size, ensuringSpine: 0)
+        #expect(engine.choice(for: 0)?.isBrowser == true)
+        let text = try #require(engine.chapterText(forSpine: 0))
+        #expect(text.contains("學習國語"))
+        #expect(!text.contains("学"))
     }
 
     @Test("conversion cost for a long chapter and a large table of contents")

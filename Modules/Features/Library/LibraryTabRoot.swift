@@ -96,8 +96,8 @@ struct LibraryTabRoot: View {
             }
             .rootTabSearchScrollEdges()
             .scrollDismissesKeyboard(.immediately)
-            .background(PageBackgroundView(scope: .explore).ignoresSafeArea())
-            .pageBackgroundToolbar(for: .explore)
+            .background(PageBackgroundView(scope: .library).ignoresSafeArea())
+            .pageBackgroundToolbar(for: .library)
             .rootTabTitle(localized("資源庫"), onScroll: .minimizesBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { moreControl }
@@ -147,6 +147,8 @@ struct LibraryTabRoot: View {
             if let book = selection.selectedBook { path.append(WorkDetailRoute(book)) }
         }
         .environment(\.explorePush, .onto($path, store: store))
+        // A source's discover page and a module's page searched from their own corner (2026-11-26).
+        .environment(\.offersPageSearch, true)
     }
 
     // MARK: •••

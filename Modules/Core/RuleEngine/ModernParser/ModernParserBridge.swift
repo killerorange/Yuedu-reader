@@ -1124,6 +1124,18 @@ class ModernParserBridge {
         return true
     }
 
+    /// A 字典規則's `showRule` read from the page its `urlRule` fetched — Legado's
+    /// `DictRule.search`: `AnalyzeRule().getString(showRule, mContent = body)`.
+    func parseDictionaryResult(showRule: String, html: String, baseURL: String) -> String {
+        let documents = JsoupDocumentCache.beginParse()
+        defer { endParse(documents) }
+        let cpuSpan = SourcePerfTrace.cpuStart()
+        defer { SourcePerfTrace.record("dict.rules", "bytes=\(html.utf8.count) \(sourceRuleData.source.bookSourceName)", since: cpuSpan) }
+        let engine = makeEngine()
+        setPage(html, on: engine, ruleURL: nil, pageURL: baseURL)
+        return engine.getString(ruleStr: showRule)
+    }
+
     /// - Parameter pageVariables: what the page's request URL put (`fetch`'s `pageScope`).
     func parseSearchResults(
         html: String,
@@ -1665,10 +1677,10 @@ class ModernParserBridge {
         //
         // Legado re-adds a literal `　　` indent per line right after this; we deliberately do not.
         // The legado-lyc branch already gates that on `book.isOnLineTxt` (it is wrong for HTML /
-        // comic / audio content), and this reader indents through `firstLineHeadIndent` on purpose:
-        // a leading U+3000 makes CoreText resolve the whole paragraph run from a glyph that user
-        // fonts like WeReadType may lack, dropping the entire line to PingFang. See
-        // `NodeAttributedStringBuilder.convert`, which also trims U+3000 back off.
+        // comic / audio content), and this reader indents through the reader style sheet's
+        // `text-indent` on purpose: a leading U+3000 makes CoreText resolve the whole paragraph run
+        // from a glyph that user fonts like WeReadType may lack, dropping the entire line to
+        // PingFang. `OnlineChapterHTML` also strips the blanks a paragraph starts with.
         if !source.ruleContent.replaceRegex.isEmpty {
             content = content
                 .components(separatedBy: .newlines)
@@ -1742,6 +1754,10 @@ class ModernParserBridge {
                 "as": handover.stream != nil ? "stream" : "page",
             ])
             content = handedOver
+        }
+        if let contentRuleError, content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Keep the exception from this page. Another chapter can use the same source session.
+            throw FetchError.sourceAPIError(String(contentRuleError.prefix(240)))
         }
         return ChapterParsePayload(
             content: content,

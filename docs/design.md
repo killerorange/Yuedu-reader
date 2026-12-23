@@ -105,9 +105,9 @@ EditSourceView()
 
 ---
 
-## 3. 設計系統 Token（綁定 `Modules/SharedUI/DesignSystem/DesignTokens.swift`）
+## 3. 設計系統 Token（綁定 `Modules/SharedUI/DesignSystem/`：顏色、字體、動畫在 `DesignTokens.swift`，間距、版面尺寸、圓角在 `DesignMetrics.swift`）
 
-**禁止寫死顏色 / 字體 / 間距 / 圓角 / 動畫時間。** 一律引用 token；缺的 token 先補進 `DesignTokens.swift` 再用。
+**禁止寫死顏色 / 字體 / 間距 / 圓角 / 動畫時間。** 一律引用 token；缺的 token 先補進對應的檔再用。
 
 ### 顏色 `DSColor`
 | 用途 | Token |
@@ -164,7 +164,7 @@ iPad 是同一個 iOS app 的原生自適應版，不是另一個 app root。共
 - 以實際 window size 自適應，不以裝置名稱推測空間；多工、Stage Manager、Split View 與旋轉都可能改變可用尺寸。
 - 延後切換到 compact 版型，直到目前版型真的無法維持可讀性與操作間距；不要只因單一 size class 或任意 breakpoint 過早縮減資訊。
 - iPhone 維持 compact/portrait 的底部 Tab Bar；iPad regular 使用系統 `TabView.sidebarAdaptable` 或 `NavigationSplitView` 等 HIG 原生容器，不自刻側欄。
-- 底部 Tab Bar 照 HIG 常駐：一般 push 進去的頁面、sheet、全螢幕、popover 都不收（使用者定，2026-10-15，推翻 2026-10-03 的「只在分頁根頁顯示」：收起的 Tab Bar 返回時會突然冒出來，SwiftUI `TabView` 沒有讓它跟著頁面一起滑走的做法——UIKit `hidesBottomBarWhenPushed` 被它忽略，iOS 26 實測）。只有這些自己的頁面用 `.hidesRootTabBar()` 收：閱讀器、固定版面閱讀器、RSS 文章、RSS 訂閱列表、作品詳情、個人資料頁、來源配置管理（使用者點名，2026-10-16）、書架選取模式（讓位給底部操作列）、探索的編輯首頁、欄目設定頁和它再推的子頁（使用者點名，2026-10-17；設定頁從長按「設定」進也收，同一頁）。收 Tab Bar 的頁面推入／返回時，iOS 27 上 Tab Bar 跟著顯示它的那一頁一起被蓋住、一起露出來，像 UIKit 的 `hidesBottomBarWhenPushed`（使用者定 2026-11-14；`RootTabBarTransitionCover` 在轉場期間把 Tab Bar 的畫面貼進那一頁，SwiftUI 仍是 Tab Bar 顯示與否的唯一主人；iOS 26.5 拍不到玻璃膠囊，所以 iOS 26 以下維持 SwiftUI 原本的行為：推入時立刻消失、返回動畫結束後才出現）。這些頁面的捲動內容底部不留邊緣模糊——隱藏的 Tab Bar 仍會讓系統在底部畫模糊；頁面自己在底部有列時用 `.hidesRootTabBar(hasBottomBar: true)` 保留（iOS 26+）。被蓋住的頁面 `onDisappear` 會撤回要求，所以從收起的頁面再推出去的頁面要自己再要求一次，否則 Tab Bar 在下一層冒出來。每個分頁有自己的 `NavigationStack`（2026-10-16 試過一個 stack 包在 `TabView` 外、讓 push 自然蓋住 Tab Bar，2026-10-17 使用者決定改回這個結構：分頁根頁的 `.searchable` 到不了外層導覽列）。分頁順序是探索・書架・資源庫・設定・搜尋，搜尋在最右（使用者定 2026-10-16，取代決策 30 的「搜尋・設定」）；探索在最左、App 開在探索（使用者定 2026-10-25）。Tab Bar 也不縮小：不用 iOS 26 的 `tabBarMinimizeBehavior`，永遠完整大小（使用者定 2026-10-15，蘋果沒有建議要縮小）。
+- 底部 Tab Bar 照 HIG 常駐：一般 push 進去的頁面、sheet、全螢幕、popover 都不收（使用者定，2026-10-15，推翻 2026-10-03 的「只在分頁根頁顯示」：收起的 Tab Bar 返回時會突然冒出來，SwiftUI `TabView` 沒有讓它跟著頁面一起滑走的做法——UIKit `hidesBottomBarWhenPushed` 被它忽略，iOS 26 實測）。只有這些自己的頁面用 `.hidesRootTabBar()` 收：閱讀器、固定版面閱讀器、RSS 文章、RSS 訂閱列表、作品詳情、個人資料頁、來源配置管理（使用者點名，2026-10-16）、書架選取模式（讓位給底部操作列）、探索的編輯首頁、欄目設定頁和它再推的子頁（使用者點名，2026-10-17；設定頁從長按「設定」進也收，同一頁）；有自己搜尋的頁面在 iOS 26 起也收：從資源庫進入的來源配置發現頁、能搜尋的模組頁、古騰堡與青空文庫的模組頁，讓原生搜尋鈕（`pageSearch`）佔右下角（同一頁從探索進入時沒有搜尋、Tab Bar 不收，`offersPageSearch` 只有資源庫的 stack 設）（使用者定 2026-11-26：留著 Tab Bar 時搜尋鈕被它蓋住、疊在「搜尋」分頁上，系統則把縮起的搜尋改放右上角；iOS 17–25 底部放不了搜尋，搜尋框在導覽列下方、Tab Bar 不收；送出後推入結果頁——來源配置是只搜它的「搜索」頁，模組是它自己的結果清單）。收 Tab Bar 的頁面推入／返回時，iOS 27 上 Tab Bar 跟著顯示它的那一頁一起被蓋住、一起露出來，像 UIKit 的 `hidesBottomBarWhenPushed`（使用者定 2026-11-14；`RootTabBarTransitionCover` 在轉場期間把 Tab Bar 的畫面貼進那一頁，SwiftUI 仍是 Tab Bar 顯示與否的唯一主人；iOS 26.5 拍不到玻璃膠囊，所以 iOS 26 以下維持 SwiftUI 原本的行為：推入時立刻消失、返回動畫結束後才出現）。這些頁面的捲動內容底部不留邊緣模糊——隱藏的 Tab Bar 仍會讓系統在底部畫模糊；頁面自己在底部有列時用 `.hidesRootTabBar(hasBottomBar: true)` 保留（iOS 26+）。被蓋住的頁面 `onDisappear` 會撤回要求，所以從收起的頁面再推出去的頁面要自己再要求一次，否則 Tab Bar 在下一層冒出來。每個分頁有自己的 `NavigationStack`（2026-10-16 試過一個 stack 包在 `TabView` 外、讓 push 自然蓋住 Tab Bar，2026-10-17 使用者決定改回這個結構：分頁根頁的 `.searchable` 到不了外層導覽列）。分頁順序是探索・書架・資源庫・設定・搜尋，搜尋在最右（使用者定 2026-10-16，取代決策 30 的「搜尋・設定」）；探索在最左、App 開在探索（使用者定 2026-10-25）。Tab Bar 往下捲時縮小：iOS 26 起用 `tabBarMinimizeBehavior(.onScrollDown)`（`rootTabBarMinimizeStyle()`），縮成目前分頁的膠囊，搜索分頁單獨一顆留在右邊（iOS 26 起用 `Tab(role: .search)`，只在搜索排最後一個時給，讀者把它排到別處就照他的順序當一般分頁；完整大小時它是分頁列最右一格，使用者定 2026-12-13），捲回頂端或點膠囊才回到完整大小——捲到一半往上捲不會展開（iOS 27.2 模擬器實測，慢拖、快滑都一樣；Apple 文件的範例說往上捲會恢復，但 `TabBarMinimizeBehavior` 沒有可調的選項）；迷你播放列跟著縮到它旁邊，按鈕照常能按（使用者定 2026-12-13，推翻 2026-10-15 的「永遠完整大小」）。Apple 文件寫縮小只支援 iPhone：iPad 頂部的分頁列不縮（iOS 27.2 實測）；iOS 17–25 沒有縮小的樣子，維持完整大小。
 - 書架的 stack 只能用 `navigationDestination(item:)`／`(isPresented:)`，**不要加型別式 `navigationDestination(for:)`**：開書的卡片閱讀器由 UIKit（`ReaderNavigationTransitionDriver`）推進這個 stack，頁面裡自帶 `NavigationStack`；iOS 18 起，stack 只要有型別式 destination，就會在 push 結束後把這種頁面移掉，開書直接閃回書架（17.5 不會；2026-10-17 實測，`DetailReaderBackSwipeUITests` 書架開書的測試會抓到）。driver 只在閱讀器還在 stack 上時接管 delegate 和邊緣返回手勢，閱讀器離開後交還，不然書架上 SwiftUI 自己 push 的頁面會沒有動畫、不能左滑返回。
 - iPad 橫豎向與視窗 resize 都要能重排；需要 reader 重分頁時，以 SwiftUI 已量到的 viewport size 作為唯一觸發來源。
 - 寬螢幕設定頁、sheet、清單與 reader overlay 使用 `DSLayout.readable*Width` token 限制行長；不要直接寫 640/760/960 等 magic number。
@@ -200,7 +200,7 @@ iPad 是同一個 iOS app 的原生自適應版，不是另一個 app root。共
 - 列圖示避開 SF Symbols 會換成在地化字形的符號：`textformat` 在中文會變成「格式」兩個字、`textformat.size`、`character.textbox` 等同理（CoreGlyphs 裡有 `.zh` 變體的都是）。`a.magnify` 也會把 a 換成「字」。字體用 `f.cursive`、字級用 `plus.magnifyingglass`。
 - 列的角色：一般設定 `.standard`；點了就執行的動作（匯出、匯入、重設單一值）`.action`；會覆蓋使用者一組設定或刪除東西的 `.destructive`，並先用 alert 確認。
 - 推進去的頁面標題要和列名相同（列叫「段評氣泡」，頁就叫「段評氣泡」）。
-- 繁中用語（2026-09-28 統一）：匯入／匯出（不用導入／導出）、自訂（不用自定義）、介面（不用界面）、儲存（不用保存）、重設（不用重置／還原）、閱讀背景（不用閱讀主題）、頁首頁尾（不用頁眉頁腳）、全域（不用全局；既有功能名如「全局翻頁」照舊，不自行改名）。改既有字串時**只改 zh-Hant 的值、不改 key**（例：「全局默認」＝「全域預設」），其他語系的值照各自慣例。
+- 繁中用語（2026-09-28 統一）：匯入／匯出（不用導入／導出）、自訂（不用自定義）、介面（不用界面）、儲存（不用保存）、重設（不用重置／還原）、頁首頁尾（不用頁眉頁腳）、全域（不用全局）。這些只換通用詞：功能名、列名、區塊名一律照舊，例如「全局翻頁」「綁定閱讀主題」「淺色／深色閱讀主題」，覺得該改就先問。改既有字串時**只改 zh-Hant 的值、不改 key**（例：「全局默認」＝「全域預設」），其他語系的值照各自慣例。
 
 ### 4.1 主題背景與 List/Form 背景連續性
 
@@ -391,11 +391,11 @@ Text("\(localized("當前速度"))：\(speechRateText)")
 
 - 正文可讀性最高優先：字體、行距、字距、邊距、背景對比可調，且預設舒適。
 - 閱讀頁 chrome（工具列/控制列）**可隱藏**，點擊喚出；沉浸時不干擾。
-- 翻頁/捲動動畫要穩定、不彈跳；位置以 `(spineIndex, charOffset)` 為準（見 CLAUDE.md）。
+- 翻頁/捲動動畫要穩定、不彈跳；位置以 `(spineIndex, charOffset)` 為準（見 AGENTS.md）。
 - 背景紋理/透明度不得降低文字對比；深色模式有專屬閱讀背景，不直接拿系統色硬套。
 - **深色模式是閱讀器自己的狀態**（`GlobalSettings.readerDarkMode`）：三種閱讀介面都有「深色／白天」——經典、現代在工具列，Apple Books 是選單最後一排（點了不收選單）。按鈕的圖示和文字讀這個狀態，不讀背景是不是黑色。沒開「綁定閱讀主題」時自訂背景一律屬於淺色模式、深色模式是黑色；開了之後淺色／深色閱讀主題各管一個模式。「跟隨裝置深淺色」只在綁定時顯示，手動切到跟裝置相反的模式會自動關掉。
 - 朗讀（TTS）高亮以「段」為單位與正文同步，不閃爍。
-- 中斷恢復：TTS 播放與下載任務在背景、電話、通知中斷後恢復時，保持章節與進度不丟；閱讀位置一律以 `(spineIndex, charOffset)` 恢復（見 CLAUDE.md）。
+- 中斷恢復：TTS 播放與下載任務在背景、電話、通知中斷後恢復時，保持章節與進度不丟；閱讀位置一律以 `(spineIndex, charOffset)` 恢復（見 AGENTS.md）。
 
 ---
 
@@ -450,7 +450,7 @@ Text("\(localized("當前速度"))：\(speechRateText)")
 - SwiftUI `toolbarTitleDisplayMode(_:)` — https://developer.apple.com/documentation/swiftui/view/toolbartitledisplaymode(_:)
 - SwiftUI `ToolbarTitleDisplayMode.inlineLarge` — https://developer.apple.com/documentation/swiftui/toolbartitledisplaymode/inlinelarge
 - Nielsen 10 Usability Heuristics — https://www.nngroup.com/articles/ten-usability-heuristics/
-- 本專案設計 token：`Modules/SharedUI/DesignSystem/DesignTokens.swift`
+- 本專案設計 token：`Modules/SharedUI/DesignSystem/DesignTokens.swift`（顏色、字體、動畫）、`DesignMetrics.swift`（間距、版面尺寸、圓角）
 - 在地化規則：見 `yuedu-tour` skill 的 Localization 章節
 
 ### 外部設計 skill 參考（知識交叉比對，非本專案規則來源）

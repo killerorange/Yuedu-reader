@@ -1,4 +1,3 @@
-import CoreText
 import SwiftUI
 import UIKit
 
@@ -38,6 +37,7 @@ struct RegexHighlightRuleEditorView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
     @Bindable private var settings = GlobalSettings.shared
     @StateObject private var model: RegexHighlightRuleEditorModel
     @State private var selectedTab = Tab.basic
@@ -160,14 +160,30 @@ struct RegexHighlightRuleEditorView: View {
                 } label: {
                     LabeledContent(localized("字體"), value: fontDisplayName(activeStyle.text.fontPostScriptName))
                 }
-                ColorPicker(
-                    localized("文字顏色"),
-                    selection: colorBinding(
-                        hex: activeStyle.text.colorHex ?? defaultTextHex,
-                        update: { value in mutateStyle { $0.text.colorHex = value } }
-                    ),
-                    supportsOpacity: false
-                )
+                Toggle(localized("漸層文字"), isOn: textGradientBinding)
+                if let gradient = activeStyle.text.effectiveGradient {
+                    ForEach(gradient.stops.indices, id: \.self) { index in
+                        ColorPicker(
+                            String(format: localized("漸層顏色 %d"), index + 1),
+                            selection: colorBinding(hex: gradient.stops[index].colorHex) { color in
+                                mutateStyle {
+                                    guard $0.text.gradient?.stops.indices.contains(index) == true else { return }
+                                    $0.text.gradient?.stops[index].colorHex = color
+                                }
+                            },
+                            supportsOpacity: false
+                        )
+                    }
+                } else {
+                    ColorPicker(
+                        localized("文字顏色"),
+                        selection: colorBinding(
+                            hex: activeStyle.text.colorHex ?? defaultTextHex,
+                            update: { value in mutateStyle { $0.text.colorHex = value } }
+                        ),
+                        supportsOpacity: false
+                    )
+                }
                 metricSlider(
                     localized("字號"),
                     value: styleDoubleBinding(\.text.fontSize, fallback: 18),
@@ -306,11 +322,8 @@ struct RegexHighlightRuleEditorView: View {
     /// 九宮格 is judged on a short quote and a long one, not on the rule's test text.
     private var framePreviewSection: some View {
         Section(localized("預覽")) {
-            highlightedPreview {
-                try model.framePreviewAttributedString(
-                    appearance: appearance,
-                    baseTextColor: UIColor(previewTheme.previewTextColor)
-                )
+            highlightedPreview(text: RegexHighlightRuleEditorModel.framePreviewText) {
+                try model.framePreviewConfiguration(appearance: appearance)
             }
         }
         .interfaceSectionSurface()
@@ -520,6 +533,16 @@ struct RegexHighlightRuleEditorView: View {
 
     // Keep the text anchored while either offset slider moves in both directions.
     // Padding outside the UIView cannot prevent its own backing layer from clipping.
+    private func previewRequest(text: String, configuration: RegexHighlightConfiguration) -> ReaderStylePreviewRequest {
+        ReaderStylePreviewRequest(title: nil, text: text, settings: RegexHighlightRuleEditorModel.previewSettings(
+            configuration: configuration,
+            appearance: appearance,
+            textColor: UIColor(previewTheme.previewTextColor),
+            backgroundColor: UIColor(previewTheme.previewBackgroundColor),
+            displayScale: displayScale
+        ))
+    }
+
     private var previewImageInset: CGFloat {
         guard activeStyle.decoration.backgroundImage != nil else { return 0 }
         let edges = RegexHighlightDecorationGeometry.combinedEdges(
@@ -530,27 +553,33 @@ struct RegexHighlightRuleEditorView: View {
     }
 
     private var highlightedPreview: some View {
-        highlightedPreview {
-            try model.previewAttributedString(
-                appearance: appearance,
-                baseTextColor: UIColor(previewTheme.previewTextColor)
-            )
+        highlightedPreview(text: model.testText) {
+            try model.previewConfiguration(appearance: appearance)
         }
     }
 
+    /// `text` laid out as a reader page lays it out (`ReaderStylePreview`) on the previewed
+    /// appearance's page, under the rule alone.
     @ViewBuilder
-    private func highlightedPreview(_ build: () throws -> NSAttributedString) -> some View {
+    private func highlightedPreview(
+        text: String,
+        _ build: () throws -> RegexHighlightConfiguration
+    ) -> some View {
         switch Result(catching: build) {
-        case .success(let attributed):
-            RegexHighlightLivePreview(attributed: attributed, contentInset: previewImageInset)
-                .frame(minHeight: DSLayout.minimumTapTarget * 3 + previewImageInset * 2)
-                .padding(DSSpacing.md)
-                .background(
-                    previewTheme.previewBackgroundColor,
-                    in: RoundedRectangle(cornerRadius: DSRadius.md, style: .continuous)
-                )
-                .padding(.vertical, DSSpacing.sm)
-                .accessibilityLabel(attributed.string)
+        case .success(let configuration):
+            ReaderStylePreviewBox(
+                request: previewRequest(text: text, configuration: configuration),
+                contentInset: previewImageInset
+            )
+            .frame(minHeight: DSLayout.minimumTapTarget * 3 + previewImageInset * 2, alignment: .top)
+            .padding(DSSpacing.md)
+            .background(
+                previewTheme.previewBackgroundColor,
+                in: RoundedRectangle(cornerRadius: DSRadius.md, style: .continuous)
+            )
+            .padding(.vertical, DSSpacing.sm)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
         case .failure(let error):
             Label(localized("預覽失敗"), systemImage: "exclamationmark.triangle")
                 .foregroundStyle(DSColor.warning)
@@ -605,6 +634,19 @@ struct RegexHighlightRuleEditorView: View {
 
     private var defaultGradient: ReaderStyleGradient {
         RegexHighlightGradientDefaults.visible(for: appearance)
+    }
+
+    /// 漸層文字 for the appearance being edited. Off leaves 文字顏色 as it was: the
+    /// gradient starts from that colour, and the rule goes back to it.
+    private var textGradientBinding: Binding<Bool> {
+        Binding(get: { activeStyle.text.effectiveGradient != nil }) { isOn in
+            let appearance = appearance
+            mutateStyle { style in
+                style.text.gradient = isOn
+                    ? RegexHighlightGradientDefaults.text(for: appearance, startingFrom: style.text.colorHex)
+                    : nil
+            }
+        }
     }
 
     private var gradientAngleBinding: Binding<Double> {
@@ -773,20 +815,22 @@ struct RegexHighlightRuleEditorView: View {
     }
 
     private var currentContrastWarning: ReaderStyleContrastWarning? {
-        guard let foreground = activeStyle.text.colorHex,
-              let background = activeStyle.decoration.backgroundColorHex else { return nil }
-        return ReaderStyleContrastEvaluator.warning(foregroundHex: foreground, backgroundHex: background)
+        contrastWarning(for: activeStyle)
     }
 
     private var hasLowContrast: Bool {
-        [model.lightStyle, model.darkStyle].contains { style in
-            guard let foreground = style.text.colorHex,
-                  let background = style.decoration.backgroundColorHex else { return false }
-            return ReaderStyleContrastEvaluator.warning(
-                foregroundHex: foreground,
-                backgroundHex: background
-            ) != nil
-        }
+        [model.lightStyle, model.darkStyle].contains { contrastWarning(for: $0) != nil }
+    }
+
+    /// The weakest contrast between the rule's text and its background colour: with
+    /// 漸層文字 every stop is text colour, so the faintest one decides.
+    private func contrastWarning(for style: ReaderStyleRuleStyle) -> ReaderStyleContrastWarning? {
+        guard let background = style.decoration.backgroundColorHex else { return nil }
+        let foregrounds = style.text.effectiveGradient?.stops.map(\.colorHex)
+            ?? style.text.colorHex.map { [$0] } ?? []
+        return foregrounds
+            .compactMap { ReaderStyleContrastEvaluator.warning(foregroundHex: $0, backgroundHex: background) }
+            .min { $0.ratio < $1.ratio }
     }
 
     private func requestSave() {
@@ -836,71 +880,6 @@ struct RegexHighlightRuleEditorView: View {
 
     private var defaultTextHex: UInt32 { appearance == .light ? 0x1C1C1E : 0xF2F2F7 }
     private var defaultBackgroundHex: UInt32 { appearance == .light ? 0xFFFFFF : 0x1C1C1E }
-}
-
-private struct RegexHighlightLivePreview: UIViewRepresentable {
-    let attributed: NSAttributedString
-    let contentInset: CGFloat
-
-    func makeUIView(context: Context) -> RegexHighlightLivePreviewView {
-        RegexHighlightLivePreviewView()
-    }
-
-    func updateUIView(_ view: RegexHighlightLivePreviewView, context: Context) {
-        view.contentInset = contentInset
-        view.attributed = attributed
-    }
-}
-
-final class RegexHighlightLivePreviewView: UIView {
-    var contentInset: CGFloat = 0 {
-        didSet { if contentInset != oldValue { setNeedsDisplay() } }
-    }
-    var attributed = NSAttributedString() {
-        didSet { setNeedsDisplay() }
-    }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isOpaque = false
-        contentMode = .redraw
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func draw(_ rect: CGRect) {
-        guard attributed.length > 0,
-              bounds.width > 1,
-              bounds.height > 1,
-              let context = UIGraphicsGetCurrentContext() else { return }
-
-        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
-        let contentRect = bounds.insetBy(dx: contentInset, dy: contentInset)
-        guard contentRect.width > 0, contentRect.height > 0 else { return }
-        let path = CGPath(rect: CGRect(origin: .zero, size: contentRect.size), transform: nil)
-        let frame = CTFramesetterCreateFrame(
-            framesetter,
-            CFRange(location: 0, length: attributed.length),
-            path,
-            nil
-        )
-
-        context.saveGState()
-        context.textMatrix = .identity
-        context.translateBy(x: 0, y: bounds.height)
-        context.scaleBy(x: 1, y: -1)
-        CoreTextHorizontalLineDrawer.drawLines(
-            of: frame,
-            contentWidth: contentRect.width,
-            contentMinX: contentRect.minX,
-            contentMinY: contentRect.minY,
-            attrStr: attributed,
-            hrDividerKey: HTMLAttributedStringBuilder.hrDividerAttribute,
-            in: context
-        )
-        context.restoreGState()
-    }
 }
 
 private extension ReaderStyleEdge {

@@ -159,22 +159,35 @@ extension ReaderView {
     func jumpToBookmark(_ bookmark: Bookmark) {
         let position = bookmark.position
         guard spineChapters.indices.contains(position.spineIndex) else { return }
-        // Its offset indexes another converted text version: here it would land on other words.
-        // How the list shows such a bookmark is the MOBI plan's step 5.
-        guard ConvertedTextVersions.shared.indexesReadText(bookmark.textVersion, bookId: bookId.uuidString) else {
-            AppLogger.cache("[ConvertedText] bookmark of another text version not jumped to bookId=\(bookId) stamp=\(bookmark.textVersion.map(String.init) ?? "none")", level: .notice)
+        // Its offset indexes another converted text version, or another device's TXT chapter
+        // index: here it would land on other words. The list shows such a bookmark greyed.
+        guard bookmark.indexesReadText(of: bookId) else {
+            AppLogger.cache("[ConvertedText] bookmark of another text version or chapter index not jumped to bookId=\(bookId) stamp=\(bookmark.textVersion.map(String.init) ?? "none")", level: .notice)
             return
         }
         if effectiveScrollMode, epubRenderer.scrollEngine != nil {
-            currentChapterIndex = position.spineIndex
-            scrollVisibleChapter = position.spineIndex
-            pendingScrollJumpTarget = position
-            moveReaderSession(to: position, source: .jump)
-            requestScrollNavigation(to: position)
+            let scroll = { (position: CoreTextReadingPosition) in
+                currentChapterIndex = position.spineIndex
+                scrollVisibleChapter = position.spineIndex
+                pendingScrollJumpTarget = position
+                moveReaderSession(to: position, source: .jump)
+                requestScrollNavigation(to: position)
+            }
+            // One the legacy engine saved in an online, Markdown or TXT chapter moves before the jump reads it.
+            // Scroll mode lays out no pages for the chapter's layout to move it (below).
+            if bookmark.offsetSpace == nil, store.holdsLegacyBookmarks(bookId: bookId, spine: position.spineIndex) {
+                Task {
+                    await moveLegacyBookmarksApart(spine: position.spineIndex)
+                    scroll(book?.bookmarks.first { $0.id == bookmark.id }?.position ?? position)
+                }
+                return
+            }
+            scroll(position)
             return
         }
         // A chapter not laid out yet may hold bookmarks saved before pictures took up source
-        // text. Its layout moves them (`bindBrowserChapterPictures`); the jump reads the moved one.
+        // text, or an online, Markdown or TXT one the legacy engine saved. Its layout moves them
+        // (`bindBrowserChapterPictures`, `legacyChapterTextMover`); the jump reads the moved one.
         if let engine = epubRenderer.engine as? BrowserLayoutPageEngine,
            engine.chapterPagination(forSpine: position.spineIndex, charOffset: 0) == nil {
             Task {
@@ -485,6 +498,9 @@ extension ReaderView {
             isTXT: book?.resolvedPipelineKind == .txt, indexReady: txtIndexReady
         ) else { return }
         guard !isRestoringPosition else { return }
+        // The saved position is another device's chapter index's, and the book opened at its
+        // start: until a place is read to here, the shelf's progress is that device's too.
+        guard !TXTIndexIdentities.shared.positionIsApart(bookId: bookId.uuidString) else { return }
 
         // Only a laid-out book has a position to save. With no engine yet — a local EPUB
         // still opening, or one that failed to — the chapter and page lists are one-entry
@@ -539,8 +555,11 @@ extension ReaderView {
         guard ReaderProgressSyncPolicy.canPublishIndexPosition(
             isTXT: book?.resolvedPipelineKind == .txt, indexReady: txtIndexReady
         ) else { return }
+        // Where the session already is, there is nothing to commit: a commit is somewhere
+        // the reader scrolled to, and one made of a book closed unread was saved as reading.
         if usesSessionLocalScrollProgress,
-           let position = autoScrollHandle.positionForPersistence?() {
+           let position = autoScrollHandle.positionForPersistence?(),
+           position != readerSessionCoordinator?.state.location.coreTextPosition {
             moveReaderSession(to: position, source: .scrollCommit)
         }
         let wasRestoring = isRestoringPosition
@@ -564,9 +583,7 @@ extension ReaderView {
         let text: String?
         if effectiveScrollMode {
             position = readerSessionCoordinator?.state.location.coreTextPosition
-            text = position.flatMap { location in
-                epubRenderer.scrollEngine?.chunks.first { $0.chapterIndex == location.spineIndex }?.attributedString.string
-            }
+            text = position.flatMap { epubRenderer.scrollEngine?.chapterText(forSpine: $0.spineIndex) }
         } else if let engine = epubRenderer.engine {
             position = coreTextPositionIfLayoutReady(engine: engine,
                 page: currentPage == 0 && engine.currentPage > 0 ? engine.currentPage : currentPage)

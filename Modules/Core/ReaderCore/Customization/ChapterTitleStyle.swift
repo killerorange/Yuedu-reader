@@ -1,10 +1,14 @@
 import CoreGraphics
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Weight
 
-/// Font weight for the in-content chapter title. Maps to a `UIFont.Weight`.
+/// Font weight for the in-content chapter title. Maps to a `PlatformFont.Weight`.
 /// Kept as a small closed set (not a raw float) so the picker and presets stay
 /// legible; the renderer synthesises the weight for fonts without a native face.
 enum ChapterTitleWeight: String, Codable, CaseIterable, Sendable {
@@ -14,7 +18,7 @@ enum ChapterTitleWeight: String, Codable, CaseIterable, Sendable {
     case semibold
     case bold
 
-    var uiFontWeight: UIFont.Weight {
+    var uiFontWeight: PlatformFont.Weight {
         switch self {
         case .light: return .light
         case .regular: return .regular
@@ -91,8 +95,8 @@ enum ChapterTitleAlignment: String, Codable, CaseIterable, Sendable {
 /// Modelled as one value type (rather than a handful of loose `GlobalSettings`
 /// fields) so that presets, "my presets", and file import/export are all just
 /// storage of this struct. Only the paged/scroll TXT and online builders honour
-/// the full set; the EPUB `<h1>` path (`NodeAttributedStringRenderer`) reads
-/// only `visible`/`size`/`bottomSpacing`, matching its previous behaviour.
+/// the full set. An EPUB's `<h1>` takes `visible` always, and size, spacing and
+/// the name font only while 套用書本間距 is off (`ReaderChapterTitleStyleSheet`).
 struct ChapterTitleStyle: Codable, Equatable, Sendable {
     /// "顯示標題": whether the in-content title is drawn at all.
     var visible: Bool
@@ -162,7 +166,7 @@ struct ChapterTitleStyle: Codable, Equatable, Sendable {
     /// `design` the renderer actually reads. Applied on decode and on preset/import/toggle apply
     /// so a malformed file can't poison layout.
     ///
-    /// The promotion is not cosmetic: `ChapterTitleAttributedBuilder` consults `design` and
+    /// The promotion is not cosmetic: the title's layout consults `design` and
     /// nothing else, so a style with advanced CSS on and `design == nil` appends no title at all —
     /// in the reader, not just in previews. Decoding used to be the only place that bridged the
     /// two, which left every style that never round-trips through a decoder silently blank: all

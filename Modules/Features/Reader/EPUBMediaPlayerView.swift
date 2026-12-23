@@ -6,6 +6,24 @@ import UIKit
 struct EPUBMediaPlayerView: View {
     let media: EPUBMediaAttachment
 
+    /// The player in a contained sheet rather than full screen; AVKit's own expand control
+    /// still enlarges a video on demand.
+    static func sheet(for media: EPUBMediaAttachment) -> UIViewController {
+        let controller = UIHostingController(rootView: EPUBMediaPlayerView(media: media))
+        controller.modalPresentationStyle = .pageSheet
+        if let sheet = controller.sheetPresentationController {
+            sheet.detents = media.kind == .video ? [.medium(), .large()] : [.medium()]
+            sheet.prefersGrabberVisible = true
+        }
+        return controller
+    }
+
+    /// The VoiceOver action that plays an audio card.
+    static func playActionName(_ media: EPUBMediaAttachment) -> String {
+        let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return title.isEmpty ? localized("播放") : String(format: localized("播放 %@"), title)
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
     @State private var isPlaying = false
@@ -136,33 +154,27 @@ struct EPUBMediaPlayerView: View {
         }
 
         let item = AVPlayerItem(asset: HeaderedMediaAsset.make(url: request.url, headers: request.headers))
-        observeFailure(of: item)
         let nextPlayer = AVPlayer(playerItem: item)
         player = nextPlayer
         if media.kind == .video {
             nextPlayer.play()
             isPlaying = true
         }
+        await surfaceFailure(of: item)
     }
 
     /// Surfaces an AVPlayerItem that fails to load/play (codec unsupported, corrupt extraction, …)
-    /// instead of leaving a silent black screen. Polls status briefly because AVPlayerItem has no
-    /// async status stream, and asset-load failures surface a short while after play() is called.
+    /// instead of leaving a silent black screen. Waits on the item's KVO status for as long as
+    /// the view's `.task` lives, so a failure that arrives late is still reported.
     @MainActor
-    private func observeFailure(of item: AVPlayerItem) {
-        Task { @MainActor in
-            for _ in 0..<20 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                switch item.status {
-                case .failed:
-                    errorMessage = localized("無法播放此影片")
-                    return
-                case .readyToPlay:
-                    return
-                default:
-                    continue
-                }
-            }
+    private func surfaceFailure(of item: AVPlayerItem) async {
+        do {
+            try await PlayerItemReadiness().wait(for: item)
+        } catch is CancellationError {
+            return
+        } catch {
+            AppLogger.error("EPUB media item failed", error: error)
+            errorMessage = localized("無法播放此影片")
         }
     }
 

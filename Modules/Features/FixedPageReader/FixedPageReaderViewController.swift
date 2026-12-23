@@ -143,7 +143,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         // SwiftUI loads this view while it builds FixedPageReaderView, which observes
         // `state`: writing it here is publishing from within that view update. The
         // book's first state goes in on the next main-queue turn, once the update is
-        // over — the same deferral CoreTextScrollHostView gives its refresh ack.
+        // over — the same deferral ReaderScrollHostView gives its refresh ack.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.state.fixedPageReaderConfiguration = self.fixedPageReaderConfiguration
@@ -224,6 +224,10 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         isSingleChapterDocumentBook ? 1 : chapters.count
     }
 
+    private var readableChapters: FixedPageReadableChapters {
+        FixedPageReadableChapters(chapters: chapters, isOnline: book.isOnline)
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         // The width follows the view: it is not the width at install time (often zero then), and
@@ -242,7 +246,10 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         super.viewWillDisappear(animated)
         restoreLegacyReaderToolbar()
         saveTask?.cancel()
-        savePosition(page: currentChapterPage, notifyLibraryViews: true)
+        // Written now: a page turned inside a chapter waits for the 60-second ceiling
+        // (`BookStore.shouldPersistPositionUpdate`), and a backup made right after closing
+        // reads the shelf file.
+        savePosition(page: currentChapterPage, forceSave: true, notifyLibraryViews: true)
     }
 
     /// The one place this reader writes its position. Nothing is saved before a chapter has
@@ -350,8 +357,20 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
 
     // MARK: Chapter loading
 
-    private func loadChapter(at index: Int, startPage: Int) {
-        guard chapters.indices.contains(index) else { return }
+    /// Opens the chapter at `requested`. When that is a volume heading (a saved place, a row of
+    /// the table of contents), the chapter it leads to opens at its first page instead.
+    private func loadChapter(at requested: Int, startPage requestedPage: Int) {
+        guard chapters.indices.contains(requested) else { return }
+        guard let index = readableChapters.opening(requested) else {
+            AppLogger.network("⟐ fixed-page reader: the table of contents holds only volume headings", context: [
+                "bookId": book.id.uuidString,
+                "chapters": chapters.count,
+            ])
+            state.isLoading = false
+            state.errorMessage = localized("目錄只有分卷標題")
+            return
+        }
+        let startPage = index == requested ? requestedPage : 0
         chapterIndex = index
         currentPages = []
         heldChapters.clear()
@@ -560,8 +579,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
     }
 
     private func selectChapter(at index: Int) {
-        guard chapters.indices.contains(index), index != chapterIndex else { return }
-        loadChapter(at: index, startPage: 0)
+        guard let opened = readableChapters.opening(index), opened != chapterIndex else { return }
+        loadChapter(at: opened, startPage: 0)
     }
 
     private func loadNextChapter() {
@@ -570,8 +589,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
             jumpToDocumentSection(at: current + 1)
             return
         }
-        guard chapterIndex + 1 < chapters.count else { return }
-        loadChapter(at: chapterIndex + 1, startPage: 0)
+        guard let next = readableChapters.next(after: chapterIndex) else { return }
+        loadChapter(at: next, startPage: 0)
     }
 
     private func loadPreviousChapter() {
@@ -582,8 +601,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
             jumpToDocumentSection(at: documentSections[current].startPage < page ? current : current - 1)
             return
         }
-        guard chapterIndex - 1 >= 0 else { return }
-        loadChapter(at: chapterIndex - 1, startPage: 0)
+        guard let previous = readableChapters.previous(before: chapterIndex) else { return }
+        loadChapter(at: previous, startPage: 0)
     }
 
     static func differsOnlyInAutoScrollSpeed(
@@ -683,8 +702,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
 
     func readerAppendNextChapter() async -> [FixedPage]? {
         guard !isSingleChapterDocumentBook,
-              let nextIndex = heldChapters.nextToAppend,
-              chapters.indices.contains(nextIndex)
+              let last = heldChapters.chapters.last,
+              let nextIndex = readableChapters.next(after: last.index)
         else { return nil }
         let token = loadToken
 
@@ -710,8 +729,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
 
     func readerPrependPreviousChapter() async -> [FixedPage]? {
         guard !isSingleChapterDocumentBook,
-              let prevIndex = heldChapters.previousToPrepend,
-              chapters.indices.contains(prevIndex)
+              let first = heldChapters.chapters.first,
+              let prevIndex = readableChapters.previous(before: first.index)
         else { return nil }
         let token = loadToken
 
@@ -752,13 +771,12 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
     // MARK: Prefetching
 
     private func prefetchAroundChapters() {
-        guard book.isOnline, let refs = book.onlineChapters, !refs.isEmpty else { return }
-        let last = refs.count - 1
-
-        let forwardIndices = [chapterIndex + 1, chapterIndex + 2]
-            .filter { $0 >= 0 && $0 <= last }
-        let backwardIndices = [chapterIndex - 1, chapterIndex - 2]
-            .filter { $0 >= 0 && $0 <= last }
+        guard book.isOnline else { return }
+        let readable = readableChapters
+        let next = readable.next(after: chapterIndex)
+        let forwardIndices = [next, next.flatMap(readable.next(after:))].compactMap { $0 }
+        let previous = readable.previous(before: chapterIndex)
+        let backwardIndices = [previous, previous.flatMap(readable.previous(before:))].compactMap { $0 }
 
         if !forwardIndices.isEmpty {
             Task(priority: .utility) {
@@ -795,15 +813,14 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
     }
 
     private func prefetchCurrentChapterPages(pages: [FixedPage], currentPage: Int) {
-        let start = currentPage + 1
         // Rasterized pages are megabytes each and are produced by our own CPU work,
         // unlike the network-bound image pages Nuke streams in.
-        let lookahead = isSingleChapterDocumentBook ? 2 : 5
-        let end = min(start + lookahead, pages.count)
-        guard start < end else { return }
-        FixedPageFrameGapProbe.span("fixedPage.prefetch", "pages=\(end - start)", thresholdMs: 4) {
+        let reach = isSingleChapterDocumentBook ? 2 : 5
+        let indices = Self.prefetchPageIndices(around: currentPage, pageCount: pages.count, reach: reach)
+        guard !indices.isEmpty else { return }
+        FixedPageFrameGapProbe.span("fixedPage.prefetch", "pages=\(indices.count)", thresholdMs: 4) {
             FixedPageImageLoader.prefetch(
-                Array(pages[start..<end]),
+                indices.map { pages[$0] },
                 targetWidth: targetWidth,
                 renderScale: traitCollection.displayScale,
                 cropBorders: fixedPageReaderConfiguration.cropBorders,
@@ -811,10 +828,21 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         }
     }
 
+    /// The pages to warm around `page`: up to `reach` after it, then as many before it,
+    /// nearest first. Both ways: with only the pages after it warmed, a page before it that was
+    /// never decoded (the book reopened mid-chapter) started loading only once it was back on
+    /// screen, and scrolling up showed each one coming in (FB-313).
+    static func prefetchPageIndices(around page: Int, pageCount: Int, reach: Int) -> [Int] {
+        guard reach > 0, (0..<pageCount).contains(page) else { return [] }
+        let after = (page + 1)..<min(page + 1 + reach, pageCount)
+        let before = stride(from: page - 1, through: max(0, page - reach), by: -1)
+        return Array(after) + Array(before)
+    }
+
     private func prefetchNextChapterImages() {
-        guard book.isOnline else { return }
-        let nextIndex = chapterIndex + 1
-        guard nextIndex < chapters.count, nextIndex != prefetchedNextChapter else { return }
+        guard book.isOnline,
+              let nextIndex = readableChapters.next(after: chapterIndex),
+              nextIndex != prefetchedNextChapter else { return }
         prefetchedNextChapter = nextIndex
 
         prefetchTask?.cancel()
@@ -855,6 +883,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         saveTask?.cancel()
         let index = chapterIndex
         saveTask = Task { [weak self] in
+            // convention-allow: timing-wait debounce: coalesces position saves while pages turn
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard let self, !Task.isCancelled else { return }
             FixedPageFrameGapProbe.span("fixedPage.savePosition", thresholdMs: 4) {

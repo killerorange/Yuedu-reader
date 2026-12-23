@@ -6,7 +6,8 @@ import XCTest
 /// stack hid the tab bar while, on iOS 27, the tabs' sidebar still slid in over the page from
 /// a swipe at the leading edge — where the reader's swipe back is. A reader now takes the
 /// sidebar away for as long as it is on screen (`keepsRootTabSidebarAway()`), so that swipe
-/// leaves it. On iOS 18 and 26 the swipe always went back, and the test holds there unchanged.
+/// leaves it. On iOS 18 and 26 the swipe always went back; there the reader takes away a
+/// sidebar that was open (FB-279, the second test).
 ///
 /// The reader is pushed from 作品詳情, as every detail page pushes one; a book tapped on an
 /// iPad's shelf opens in a cover over the tabs, where there is no sidebar to pull.
@@ -62,12 +63,17 @@ final class IPadReaderSidebarUITests: XCTestCase {
         XCTAssertTrue(waitUntilGone(noFile), app.debugDescription)
         attachScreenshot(of: app, named: "reader pushed from 作品詳情")
 
-        // From the leading edge, as far as a swipe back goes.
+        // From the leading edge to well past the middle of the page, so that where the finger
+        // lifts decides the pop: UIKit finishes an interactive pop let go past half way, and
+        // one let go short of it only if the finger is still moving fast enough. A drag to
+        // 0.45 lifted at 41% and about 500 pt/s, the drag slowing as it ends, and UIKit
+        // finished one such pop and cancelled the next: 1 run in 5 passed on an idle iPad
+        // simulator (iOS 26.5, 2026-12-04), with the swipe recognised every time.
         let window = app.windows.firstMatch
         let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
             .withOffset(CGVector(dx: 1, dy: 0))
         edge.press(forDuration: 0.05,
-                   thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.5)),
+                   thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)),
                    withVelocity: 900, thenHoldForDuration: 0)
 
         attachScreenshot(of: app, named: "after the leading-edge swipe")
@@ -75,6 +81,74 @@ final class IPadReaderSidebarUITests: XCTestCase {
                        "the swipe opened the tabs' sidebar over the reader\n\(app.debugDescription)")
         XCTAssertTrue(read.waitForExistence(timeout: 10),
                       "the swipe left the reader for 作品詳情\n\(app.debugDescription)")
+    }
+
+    /// FB-279: with the tabs' sidebar open, a reader pushed in a tab's stack came up beside it
+    /// and the sidebar stayed over the page (iPadOS 26). The text and comic readers of 作品詳情,
+    /// a 線上 book's page, 青空文庫 and 公共圖書館 are pushed, which is how a book opened from
+    /// 探索 or a search result is read; 書架, 自動接續閱讀, an imported book, 搜索's 最近閱讀,
+    /// the browser, and the audiobook and video players open in a cover over the tabs.
+    /// The sidebar closes for the reader and is open again after it.
+    @MainActor
+    func testAnOpenSidebarClosesForAPushedReaderAndOpensAgainAfterIt() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "the sidebar is an iPad's")
+        if #unavailable(iOS 18.0) { throw XCTSkip("the root tabs have a sidebar from iOS 18") }
+        // Landscape, where an open sidebar stays beside the page: in portrait it floats over
+        // the tab and the next tap outside it closes it (iPadOS 26.5).
+        XCUIDevice.shared.orientation = .landscapeLeft
+        addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = .portrait }
+        let app = try launchSeededShelf()
+
+        let list = app.descendants(matching: .any)["home_book_list"]
+        XCTAssertTrue(list.waitForExistence(timeout: 30), app.debugDescription)
+        // The sidebar's own rows, which are in the tree only while it is open.
+        let sidebarRow = app.cells.containing(NSPredicate(format: "label == %@", "設定")).firstMatch
+        // A fresh install starts with it open in landscape on iPadOS 26.5; open it otherwise.
+        if !sidebarRow.waitForExistence(timeout: 3) {
+            let toggle = app.buttons["ToggleSideBar"].firstMatch
+            XCTAssertTrue(toggle.waitForExistence(timeout: 10), app.debugDescription)
+            toggle.tap()
+        }
+        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 10), "the sidebar is open\n\(app.debugDescription)")
+
+        let more = list.buttons.matching(NSPredicate(format: "label == %@", "更多")).firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 10), app.debugDescription)
+        more.tap()
+        let showWork = app.buttons["作品詳情"].firstMatch
+        XCTAssertTrue(showWork.waitForExistence(timeout: 10), app.debugDescription)
+        showWork.tap()
+        let read = app.buttons.matching(
+            NSPredicate(format: "label IN %@", ["繼續閱讀", "立即閱讀", "開始閱讀"])
+        ).firstMatch
+        XCTAssertTrue(read.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(sidebarRow.exists, "作品詳情 keeps the sidebar\n\(app.debugDescription)")
+        read.tap()
+        // The seeded book has no file, which the reader says in an alert over the page.
+        let noFile = app.alerts.buttons["確定"].firstMatch
+        if noFile.waitForExistence(timeout: 10) { noFile.tap() }
+        XCTAssertTrue(waitUntilGone(noFile), app.debugDescription)
+        let back = app.buttons["reader_back_button"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 20), "the reader opens\n\(app.debugDescription)")
+        attachScreenshot(of: app, named: "reader pushed with the sidebar open")
+        XCTAssertTrue(waitUntilGone(sidebarRow),
+                      "the sidebar stayed over the reader\n\(app.debugDescription)")
+        // 深色 changes a setting the root tabs read: they are drawn again, and the sidebar
+        // stays away.
+        let dark = app.buttons["深色"].firstMatch
+        XCTAssertTrue(dark.waitForExistence(timeout: 10), app.debugDescription)
+        dark.tap()
+        let light = app.buttons["白天"].firstMatch
+        XCTAssertTrue(light.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(sidebarRow.exists, "the sidebar came back over the reader\n\(app.debugDescription)")
+        attachScreenshot(of: app, named: "reader after 深色")
+        light.tap()
+        XCTAssertTrue(dark.waitForExistence(timeout: 10), app.debugDescription)
+
+        back.tap()
+        XCTAssertTrue(read.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 10),
+                      "the sidebar is open again after the reader\n\(app.debugDescription)")
+        attachScreenshot(of: app, named: "作品詳情 after the reader")
     }
 
     /// An iPhone has no sidebar, and its readers ask all the same: the tab bar is back, with

@@ -5,21 +5,11 @@ import OSLog
 // MARK: - HTML to Plain Text
 import SwiftSoup
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
-import ReadiumShared
-
-// MARK: - Book Chapter
-
-struct BookChapter: Identifiable, Codable {
-    var id = UUID()
-    var index: Int
-    var title: String
-    var content: String
-    var href: String = ""  // EPUB chapter path, used as the rendering baseURL
-    var level: Int = 0  // TOC indentation level (0 = top, 1 = sub-chapter, …)
-    var fragment: String? = nil  // EPUB TOC anchor within the spine file (the part after '#')
-    var updateTime: String? = nil  // Online books: `OnlineChapterRef.updateTime`, the TOC row's second line
-}
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Online Chapter Reference
 
@@ -47,6 +37,13 @@ struct Bookmark: Identifiable, Codable, Equatable {
     /// book that is not converted. Encoded only when present, so other books' records keep
     /// their bytes and their sync hash.
     var textVersion: Int?
+    /// The TXT chapter index its place counts in (`TXTIndexIdentity`); nil for one saved
+    /// before places were stamped, and for a book that is not a TXT. Encoded only when present.
+    var txtIndex: String?
+    /// The text its place counts in where a book's chapters moved from the legacy engine's
+    /// string to the browser engine's text (`OffsetSpace`); nil for one the legacy engine saved,
+    /// and for a book that never moved. Encoded only when present.
+    var offsetSpace: Int?
 
     init(
         chapterIndex: Int,
@@ -60,7 +57,9 @@ struct Bookmark: Identifiable, Codable, Equatable {
         date: Date = Date(),
         annotationStyle: AnnotationStyle? = nil,
         annotationColor: AnnotationColor? = nil,
-        textVersion: Int? = nil
+        textVersion: Int? = nil,
+        txtIndex: String? = nil,
+        offsetSpace: Int? = nil
     ) {
         self.id = id
         self.chapterIndex = chapterIndex
@@ -74,7 +73,20 @@ struct Bookmark: Identifiable, Codable, Equatable {
         self.annotationStyle = annotationStyle
         self.annotationColor = annotationColor
         self.textVersion = textVersion
+        self.txtIndex = txtIndex
+        self.offsetSpace = offsetSpace
     }
+
+    /// Whether its place is one this device's reader can show: in the converted text it reads
+    /// (`ConvertedTextVersions`) and in the TXT chapter index it opened with
+    /// (`TXTIndexIdentities`). One that is not is listed, greyed, and never jumped to or drawn.
+    func indexesReadText(of bookId: UUID) -> Bool {
+        ConvertedTextVersions.shared.indexesReadText(textVersion, bookId: bookId.uuidString)
+            && !TXTIndexIdentities.shared.isApart(self, bookId: bookId.uuidString)
+    }
+
+    /// How much of a highlight's text its excerpt keeps, in characters.
+    static let highlightExcerptLength = 80
 
     /// 書籤卡片摘錄的字數上限。卡片給摘錄兩行，而章首那一頁的開頭是排進版面的
     /// 章名、顯示時會被 `ReaderBookmarkExcerpt.body(of:chapterTitle:)` 去掉，
@@ -103,7 +115,7 @@ struct Bookmark: Identifiable, Codable, Equatable {
         case id, chapterIndex, chapterTitle, position, length, kind, date, note, excerpt
         case spineIndex, charOffset, pageIndex
         case annotationStyle, annotationColor
-        case textVersion
+        case textVersion, txtIndex, offsetSpace
     }
 
     init(from decoder: Decoder) throws {
@@ -126,6 +138,14 @@ struct Bookmark: Identifiable, Codable, Equatable {
         annotationStyle = try? c.decode(AnnotationStyle.self, forKey: .annotationStyle)
         annotationColor = try? c.decode(AnnotationColor.self, forKey: .annotationColor)
         textVersion = try? c.decode(Int.self, forKey: .textVersion)
+        txtIndex = try? c.decode(String.self, forKey: .txtIndex)
+        do {
+            offsetSpace = try c.decodeIfPresent(Int.self, forKey: .offsetSpace)
+        } catch {
+            // Read as unstamped, which is what every record was before the stamp.
+            AppLogger.sync("Bookmark offsetSpace unreadable id=\(id)", error: error)
+            offsetSpace = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -142,15 +162,24 @@ struct Bookmark: Identifiable, Codable, Equatable {
         try c.encodeIfPresent(annotationStyle, forKey: .annotationStyle)
         try c.encodeIfPresent(annotationColor, forKey: .annotationColor)
         try c.encodeIfPresent(textVersion, forKey: .textVersion)
+        try c.encodeIfPresent(txtIndex, forKey: .txtIndex)
+        try c.encodeIfPresent(offsetSpace, forKey: .offsetSpace)
     }
 }
 
+/// The text a saved place counts characters in, where a book's chapters moved from one
+/// engine's text to another's (PLAN 3-5).
+enum OffsetSpace {
+    /// The browser engine's source text (`BrowserChapterLayout.sourceText`). An online or
+    /// Markdown chapter's place without it is the legacy engine's, moved once (`LegacyBookmarks`).
+    static let browserText = 1
+}
+
 extension Array where Element == Bookmark {
-    /// Those whose place indexes the text this device reads the book from
-    /// (`ConvertedTextVersions`): all of them, unless the book is converted.
+    /// Those whose place this device's reader can show (`Bookmark.indexesReadText`): all of
+    /// them, unless the book is converted or a TXT with places from another chapter index.
     func indexingReadText(of bookId: UUID) -> [Bookmark] {
-        guard ConvertedTextVersions.shared.version(for: bookId.uuidString) != nil else { return self }
-        return filter { ConvertedTextVersions.shared.indexesReadText($0.textVersion, bookId: bookId.uuidString) }
+        filter { $0.indexesReadText(of: bookId) }
     }
 
     func sortedByStablePosition() -> [Bookmark] {
@@ -212,6 +241,43 @@ extension ReadingBook {
     /// iPhone, and it overwrote it (feedback #6). Only what the reader did belongs in the hash.
     func strippedForSync() -> ReadingBook {
         withoutTableOfContents().withDeviceLocalState(of: nil)
+    }
+
+    /// The value the sync hash is computed from: `strippedForSync()` without the bookmarks'
+    /// `offsetSpace`. A build that does not know the stamp uploads the book without it, and seen
+    /// in the hash that would read as an edit: taken, the stamps would be put back here
+    /// (`keepingBookmarkStamps(of:)`), and the book uploaded again on every round with that
+    /// build. A bookmark is stamped only as it moves or is made, which the hash sees. The stamps
+    /// still upload.
+    func hashedForSync() -> ReadingBook {
+        var copy = strippedForSync()
+        guard copy.bookmarks.contains(where: { $0.offsetSpace != nil }) else { return copy }
+        copy.bookmarks = copy.bookmarks.map { bookmark in
+            var unstamped = bookmark
+            unstamped.offsetSpace = nil
+            return unstamped
+        }
+        return copy
+    }
+
+    /// This book, arrived from a sync, with the stamps of `local`'s bookmarks put back on the
+    /// same bookmarks where they arrived without one: same id, place and length. A build that
+    /// does not know `offsetSpace` drops it when it uploads the book, and a bookmark that lost
+    /// its stamp is read as one saved in the legacy engine's offsets (`LegacyBookmarks`).
+    /// Delete once no build from before 3-5 (2026-12) syncs.
+    func keepingBookmarkStamps(of local: ReadingBook) -> ReadingBook {
+        let stamped = Dictionary(local.bookmarks.filter { $0.offsetSpace != nil }.map { ($0.id, $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        guard !stamped.isEmpty else { return self }
+        var copy = self
+        copy.bookmarks = bookmarks.map { bookmark in
+            guard bookmark.offsetSpace == nil, let mine = stamped[bookmark.id], mine.position == bookmark.position,
+                  mine.length == bookmark.length else { return bookmark }
+            var kept = bookmark
+            kept.offsetSpace = mine.offsetSpace
+            return kept
+        }
+        return copy
     }
 
     /// This book with the state each device keeps for itself taken from `local`, the record this
@@ -606,6 +672,34 @@ extension ReadingBook {
         return contentPipelineKind
     }
 
+    /// The offset space this book's reading places and bookmarks are counted in now, stamped on
+    /// each one saved or made (`OffsetSpace`): the browser engine's text, for a book whose places
+    /// the legacy engine saved before (an online book; a local TXT or Markdown one, PLAN 4-1,
+    /// 4-2). Nil for every other book: its offsets never moved engines, or moved by a rule of
+    /// their own (an EPUB's pictures, `PictureOffsetMigration`).
+    var currentOffsetSpace: Int? {
+        if isOnline { return resolvedPipelineKind == .html ? OffsetSpace.browserText : nil }
+        return resolvedPipelineKind == .txt ? OffsetSpace.browserText : nil
+    }
+
+    /// The bookmarks a page of this book compares with and changes by range: those whose place
+    /// counts in the text on it (`Bookmark.indexesReadText`), moved already where the book's
+    /// places moved engines (`LegacyBookmarks`). One still in the legacy engine's offsets marks
+    /// other words than the page has there: a highlight made on the page would merge with it or
+    /// replace it, and the passage it marked would be gone. The list shows every bookmark.
+    var bookmarksOnPages: [Bookmark] {
+        let readable = bookmarks.indexingReadText(of: id)
+        guard let currentOffsetSpace else { return readable }
+        return readable.filter { $0.offsetSpace == currentOffsetSpace }
+    }
+
+    /// A local Markdown file: read as TXT's kind, laid out from its own sections.
+    var isMarkdown: Bool {
+        guard !isOnline, resolvedPipelineKind == .txt else { return false }
+        let filename = contentFilename.lowercased()
+        return filename.hasSuffix(".md") || filename.hasSuffix(".markdown")
+    }
+
     var allowsUserSelectedReaderFont: Bool {
         if resolvedPipelineKind == .manga || resolvedPipelineKind == .audio
             || resolvedPipelineKind == .video { return false }
@@ -625,231 +719,6 @@ extension ReadingBook {
         if resolvedPipelineKind == .fixedPage, source == "local_epub" { return "EPUB" }
         return resolvedPipelineKind.displayFormat
     }
-}
-
-enum BookPipelineKind: String, Codable {
-    case epub
-    case txt
-    case html
-    case manga
-    case fixedPage
-    case audio
-    /// An online book from a video source (`OnlineBookContentKind.video`). A build that
-    /// predates it decodes the raw value as unknown and falls back to inference (`.html`).
-    case video
-
-    var allowsUserSelectedReaderFont: Bool {
-        switch self {
-        case .txt, .epub:
-            return true
-        case .html, .manga, .fixedPage, .audio, .video:
-            return false
-        }
-    }
-
-    /// Short label for the 格式 chip in the reader's book card. File-format names stay
-    /// untranslated; the two content kinds that aren't a file extension are localized.
-    var displayFormat: String {
-        switch self {
-        case .epub: return "EPUB"
-        case .txt: return "TXT"
-        case .html: return "HTML"
-        case .fixedPage: return "PDF"
-        case .manga: return localized("漫畫")
-        case .audio: return localized("有聲書")
-        case .video: return localized("影片")
-        }
-    }
-}
-
-enum BookRendererPreference: String, Codable {
-    case defaultWeb
-    case forcedLegacy
-    case forcedWeb
-}
-
-enum BookCompatibilityState: String, Codable {
-    case defaultWeb
-    case autoFallback
-    case forcedLegacy
-    case quarantined
-
-    /// Written by this device's own failures, not chosen: kept off sync
-    /// (`ReadingBook.withDeviceLocalState(of:)`).
-    var isAutomatic: Bool { self == .autoFallback || self == .quarantined }
-}
-
-enum BookOfflineDownloadState: String, Codable, Sendable {
-    case none
-    case downloading
-    case available
-    case partial
-    case failed
-    case paused
-}
-
-enum BookResourceRole: String, Codable {
-    case content
-    case stylesheet
-    case font
-    case image
-    case cover
-    case unknown
-}
-
-enum PageRenderState: Equatable {
-    case missing
-    case loading
-    case thumbnail
-    case full
-    case failed
-}
-
-struct BookResource: Codable, Equatable {
-    let href: String
-    let mediaType: String
-    let role: BookResourceRole
-}
-
-struct BookSpineItem: Codable, Equatable {
-    let href: String
-    let title: String
-    let mediaType: String
-}
-
-struct BookManifest: Codable, Equatable {
-    let title: String
-    let author: String
-    let pipelineKind: BookPipelineKind
-    let spine: [BookSpineItem]
-    let resources: [BookResource]
-    let toc: [EPUBTocEntry]
-}
-
-struct EPUBCSSResource {
-    let content: String
-    let baseDir: URL
-}
-
-struct EPUBChapterRaw {
-    let href: String
-    let title: String
-    let html: String
-    let cssEntries: [EPUBCSSResource]
-    let baseURL: URL
-    let mediaType: String
-
-    init(
-        href: String,
-        title: String,
-        html: String,
-        cssEntries: [EPUBCSSResource] = [],
-        baseURL: URL,
-        mediaType: String = "application/xhtml+xml"
-    ) {
-        self.href = href
-        self.title = title
-        self.html = html
-        self.cssEntries = cssEntries
-        self.baseURL = baseURL
-        self.mediaType = mediaType
-    }
-}
-
-/// The original of a book converted from an Aozora Bunko text (`ReadingBook.aozora`).
-struct AozoraBookSource: Codable, Equatable, Sendable {
-    /// The original `.txt` or `.zip`, in the book files' folder next to the EPUB.
-    var originalFilename: String
-    /// `String.Encoding.rawValue` of the encoding the text was read with.
-    var sourceEncoding: UInt
-    var catalogWorkID: String?
-
-    init(originalFilename: String, sourceEncoding: UInt, catalogWorkID: String? = nil) {
-        self.originalFilename = originalFilename
-        self.sourceEncoding = sourceEncoding
-        self.catalogWorkID = catalogWorkID
-    }
-
-    private enum CodingKeys: String, CodingKey { case originalFilename, sourceEncoding, catalogWorkID }
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        originalFilename = try values.decode(String.self, forKey: .originalFilename)
-        sourceEncoding = try values.decode(UInt.self, forKey: .sourceEncoding)
-        catalogWorkID = try values.decodeIfPresent(String.self, forKey: .catalogWorkID)
-    }
-    func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(originalFilename, forKey: .originalFilename)
-        try values.encode(sourceEncoding, forKey: .sourceEncoding)
-        // A missing ID must not change old books' stable hashes during sync.
-        try values.encodeIfPresent(catalogWorkID, forKey: .catalogWorkID)
-    }
-}
-
-struct EPUBTocEntry: Codable, Equatable {
-    let href: String
-    let title: String
-    let level: Int
-}
-
-struct EPUBParsedBook {
-    let title: String
-    let author: String
-    let chapters: [EPUBChapterRaw]
-    let basePath: URL
-    let coverImageURL: URL?
-    let tocEntries: [EPUBTocEntry]
-
-    static func placeholder(title: String, author: String, basePath: URL) -> EPUBParsedBook {
-        EPUBParsedBook(
-            title: title,
-            author: author,
-            chapters: [],
-            basePath: basePath,
-            coverImageURL: nil,
-            tocEntries: []
-        )
-    }
-
-    func makePackage(
-        pipelineKind: BookPipelineKind,
-        originalSourceURL: URL?
-    ) -> BookPackage {
-        let manifest = BookManifest(
-            title: title,
-            author: author,
-            pipelineKind: pipelineKind,
-            spine: chapters.map { chapter in
-                BookSpineItem(
-                    href: chapter.href,
-                    title: chapter.title,
-                    mediaType: chapter.mediaType
-                )
-            },
-            resources: [],
-            toc: tocEntries
-        )
-
-        return BookPackage(
-            title: title,
-            author: author,
-            pipelineKind: pipelineKind,
-            basePath: basePath,
-            originalSourceURL: originalSourceURL,
-            manifest: manifest,
-            parsedBook: self
-        )
-    }
-}
-
-struct BookPackage {
-    let title: String
-    let author: String
-    let pipelineKind: BookPipelineKind
-    let basePath: URL
-    let originalSourceURL: URL?
-    let manifest: BookManifest
-    let parsedBook: EPUBParsedBook
 }
 
 enum OnlineChapterRenderArtifact {
@@ -1001,75 +870,6 @@ struct BookInfoPackage: Codable {
 }
 
 typealias RenderPackage = BookPackage
-
-struct ReaderRenderSettings: Equatable {
-    let theme: String
-    var textColor: UIColor
-    var backgroundColor: UIColor
-    let fontSize: CGFloat
-    let lineHeightMultiple: CGFloat
-    let lineSpacing: CGFloat
-    let paragraphSpacing: CGFloat
-    let letterSpacing: CGFloat
-    /// The reader's 左右邊距 as laid out, measured from the window's side safe areas. The page's
-    /// side insets, safe area included, are `contentInsets.left` and `.right`, which can differ.
-    let marginH: CGFloat
-    let marginV: CGFloat
-    let footerHeight: CGFloat
-    let contentInsets: UIEdgeInsets
-    var writingMode: ReaderWritingMode = .horizontal
-    /// PostScript name of the user-selected reader font (nil = publication default
-    /// for EPUB, system font for plain text). EPUB resolvers consume this snapshot
-    /// before measurement; equality also invalidates layout when the font changes.
-    var fontPostScriptName: String? = nil
-    var isBold: Bool = false
-    // In-content chapter title (rendered at the top of each chapter). The full
-    // ChapterTitleStyle (size/spacing/weight/alignment/split/fonts) drives the
-    // paged & scroll TXT and online builders; the EPUB <h1> path reads only
-    // visible/size/bottomSpacing. Included here so a change re-triggers
-    // pagination via the relayout dedup check (ChapterTitleStyle is Equatable).
-    var chapterTitleStyle: ChapterTitleStyle = .default
-    /// Optional user-selected reader background. The URL stays value-semantic so
-    /// layout invalidation can distinguish a new imported image without retaining
-    /// UIKit image objects in persisted render settings.
-    var readerBackgroundImageURL: URL? = nil
-    /// Immutable regex rules used by every attributed-string build path.
-    var regexHighlightConfiguration: RegexHighlightConfiguration = .disabled
-    /// Selects the light/dark rule style without consulting mutable UI state.
-    var readerStyleAppearance: ReaderStyleAppearance = .light
-    /// Invalidates draw-only image decoration snapshots after asset mutations.
-    var readerStyleAssetRevision: UInt64 = 0
-    /// 對話氣泡. Lives here rather than being read from settings at draw time so
-    /// that switching it on re-runs layout: the bubble's side, width and padding
-    /// are baked into paragraph indents while the string is built.
-    var dialogueBubbleStyle: ReaderDialogueBubbleStyle = .default
-    /// 繁簡轉換. Applied while the string is built — ahead of replace rules, as legado
-    /// does — so switching it re-runs layout rather than repainting.
-    var textConversion: TextConversion = .original
-    /// 整章翻譯. Translations are spliced into the chapter documents, so switching it re-runs
-    /// layout; a chapter's translations arriving refreshes that chapter alone.
-    var translation: ReaderTranslationPresentation = .off
-    /// The book being laid out. `CJKTypographyStyleResolver` keeps one CJK typography
-    /// style per book, so its titles and chapters are set alike. Nil outside a book.
-    var bookID: UUID? = nil
-    /// 底部對齊: spread each filled page's leftover space over its lines so the last line
-    /// sits on the content bottom. Paged surface only; the scroll surface always carries false.
-    var bottomJustify: Bool = false
-    /// 套用書本間距: an EPUB's stylesheet line height and paragraph margins win over the
-    /// reader's 行距／段距 (on), or are dropped so the reader's apply everywhere (off).
-    /// Read by the EPUB builder alone; baked into paragraph styles, so a change re-runs layout.
-    var usesBookSpacing: Bool = true
-    /// 段首縮排 in characters of the body size, for the formats whose paragraphs the reader
-    /// sets itself (TXT, online chapters). An EPUB's indent is its stylesheet's.
-    var firstLineIndentEm: CGFloat = ReaderFirstLineIndent.default
-    /// 對齊 for body paragraphs that carry no alignment of their own.
-    var bodyTextAlignment: ReaderBodyTextAlignment = .justified
-    /// Pixels per point of the window the reader is in: tables, formulas and media placeholders
-    /// are drawn into bitmaps at this density, so moving to a screen of another density re-runs
-    /// layout. The reader passes its own (`ReaderRenderSettingsSnapshotInput.displayScale`);
-    /// the default only serves tests and previews that lay a chapter out with no window.
-    var displayScale: CGFloat = 1
-}
 
 enum TOCLayoutMode {
     case horizontalList

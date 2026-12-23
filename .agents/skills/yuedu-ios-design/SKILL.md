@@ -12,7 +12,7 @@ Apply these guardrails to every user-facing SwiftUI change. Read the repo-root `
 Consult only the context needed for the change:
 
 - `docs/design.md`: the matching section for substantial design work or an unresolved convention.
-- `Modules/SharedUI/DesignSystem/DesignTokens.swift`: the relevant token definitions when changing styling.
+- `Modules/SharedUI/DesignSystem/DesignTokens.swift` (colours, fonts, animations) and `DesignMetrics.swift` (spacing, layout sizes, radii): the relevant token definitions when changing styling.
 - `Resources/*.lproj/Localizable.strings` (zh-Hant, zh-Hans, en, ja, ko): search the affected keys when changing user-visible text. Do not read any of these files in full.
 
 ## Decision Order
@@ -35,7 +35,7 @@ Resolve conflicts in this order: **Apple platform behavior and accessibility > e
 12. Ask permissions in context at the moment of need, never at launch, with an explanation screen first and a designed denied path. Use `alert`/`confirmationDialog` only for critical decisions (2 buttons preferred, max 3). Every custom gesture needs a visible button/menu alternative; never intercept system gestures (edge-swipe back, notifications/Control Center pull-downs).
 13. Section footers: all section-level explanatory notes, hints, and limits must use native `Section { ... } footer: { Text(...) }` with `.dsSectionFooter()` (Apple HIG standard 13pt Footnote + `DSColor.textSecondary`). Never hand-roll explanatory notes as standard rows inside a Section, subtitle text inside a `Toggle`'s `VStack`, or standalone empty-content Sections.
 14. **A footer earns its place or it does not exist.** Write one only for what the reader cannot work out from the control itself: a cost, a risk, a side effect, a non-obvious precondition, or where the data came from. If the label already says it, there is no footer — 「重新整理名單」 needs no paragraph explaining that it rebuilds the list. Aim for one sentence; two is the ceiling. Do not restate the button, narrate the implementation, or explain a feature's rationale. Before adding one, ask what the reader would get wrong without it; if the answer is "nothing", delete it.
-15. Settings rows use `SettingsRows` (`Modules/SharedUI/Components/SettingsRows.swift`): wrap native controls with `SettingsRowLabel` / `SettingsValueLabel` / `SettingsSliderRow` / `SettingsLockedRow` so every row on a page shares one icon size, colour and alignment. A pushed page's title matches its row's name. zh-Hant wording: 匯入/匯出, 自訂, 介面, 儲存, 重設, 閱讀背景, 頁首頁尾, 全域 — see `docs/design.md` §4.
+15. Settings rows use `SettingsRows` (`Modules/SharedUI/Components/SettingsRows.swift`): wrap native controls with `SettingsRowLabel` / `SettingsValueLabel` / `SettingsSliderRow` / `SettingsLockedRow` so every row on a page shares one icon size, colour and alignment. A pushed page's title matches its row's name. zh-Hant wording: 匯入/匯出, 自訂, 介面, 儲存, 重設, 頁首頁尾, 全域 replace only the generic words; feature, row and section names stay as they are (全局翻頁, 綁定閱讀主題, 淺色／深色閱讀主題) unless the user agrees to a rename — see `docs/design.md` §4.
 
 ## Sheet Rules
 
@@ -62,10 +62,10 @@ Run:
 ```bash
 ruby scripts/check_localizations.rb
 git diff --check
-grep -rn -E "toolbarTitleDisplayMode\(\.(automatic|large|inlineLarge)\)|navigationBarTitleDisplayMode\(\.(automatic|large)\)|rootTabTitle\(" Modules Targets --include="*.swift"
+python3 scripts/check_conventions.py
 ```
 
-The grep flags every `.automatic` / `.large` / `.inlineLarge` use, and every `rootTabTitle(` use; only the whitelisted main roots (`HomeView`, `ExploreHome`, `LibraryTabRoot`, `SettingsView`, and `BookSearchView`'s tab-root branch) and its own definition in `RootTabTitle.swift` may use `rootTabTitle(_:onScroll:)`.
+`check_conventions.py` enforces the title rule ([tab-root-title]: `rootTabTitle(` only in the five tab roots and its own definition; [title-display-mode]: no `.automatic` / `.large` / `.inlineLarge`) and catches hardcoded RGB colors and system fonts in Features/SharedUI ([hardcoded-style]); a missing `.inline` or other hardcoded styling is still on review. It fails on any new violation; `--list` shows every one, including recorded debt.
 
 For code changes, run the directly relevant regression required by AGENTS.md. Reuse results for unchanged code and environment; the static checks above do not replace that regression.
 

@@ -4,39 +4,47 @@ import Foundation
 // MARK: - Safe Decoding Extensions (null / missing key / type mismatch tolerance)
 
 extension KeyedDecodingContainer {
+    /// One candidate type of a tolerant decode. Legado packs write the same field as a string,
+    /// a number or a bool depending on the exporter, so a type mismatch here means "try the
+    /// next candidate", and each `safe*` caller has its documented default when none fits.
+    func probe<T: Decodable>(_ type: T.Type, forKey key: Key) -> T? {
+        // convention-allow: silent-try a mismatch only hands the field to the next candidate type
+        try? decodeIfPresent(type, forKey: key)
+    }
+
     /// Returns "" when encountering null or missing key, without throwing
     func safeString(forKey key: Key) -> String {
-        if let s = try? decodeIfPresent(String.self, forKey: key) { return s }
+        if let s = probe(String.self, forKey: key) { return s }
         // Some Legado fields may be serialized as numbers instead of strings
-        if let i = try? decodeIfPresent(Int.self, forKey: key) { return String(i) }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return String(d) }
-        if let b = try? decodeIfPresent(Bool.self, forKey: key) { return b ? "true" : "false" }
+        if let i = probe(Int.self, forKey: key) { return String(i) }
+        if let d = probe(Double.self, forKey: key) { return String(d) }
+        if let b = probe(Bool.self, forKey: key) { return b ? "true" : "false" }
         return ""
     }
 
     /// Int tolerant decoding: accepts Int, String("0"), Double, Bool
     func safeInt(forKey key: Key) -> Int {
-        if let i = try? decodeIfPresent(Int.self, forKey: key) { return i }
-        if let s = try? decodeIfPresent(String.self, forKey: key), let i = Int(s) { return i }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return Int(d) }
-        if let b = try? decodeIfPresent(Bool.self, forKey: key) { return b ? 1 : 0 }
+        if let i = probe(Int.self, forKey: key) { return i }
+        if let s = probe(String.self, forKey: key), let i = Int(s) { return i }
+        if let d = probe(Double.self, forKey: key) { return Int(d) }
+        if let b = probe(Bool.self, forKey: key) { return b ? 1 : 0 }
         return 0
     }
 
     /// Int64 tolerant decoding: accepts Int64, Int, String, Double
     func safeInt64(forKey key: Key) -> Int64 {
-        if let i = try? decodeIfPresent(Int64.self, forKey: key) { return i }
-        if let i = try? decodeIfPresent(Int.self, forKey: key) { return Int64(i) }
-        if let s = try? decodeIfPresent(String.self, forKey: key), let i = Int64(s) { return i }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return Int64(d) }
+        if let i = probe(Int64.self, forKey: key) { return i }
+        if let i = probe(Int.self, forKey: key) { return Int64(i) }
+        if let s = probe(String.self, forKey: key), let i = Int64(s) { return i }
+        if let d = probe(Double.self, forKey: key) { return Int64(d) }
         return 0
     }
 
     /// Bool tolerant decoding: accepts Bool, Int(0/1), String("true"/"false"/"0"/"1")
     func safeBool(forKey key: Key, defaultValue: Bool = false) -> Bool {
-        if let b = try? decodeIfPresent(Bool.self, forKey: key) { return b }
-        if let i = try? decodeIfPresent(Int.self, forKey: key) { return i != 0 }
-        if let s = try? decodeIfPresent(String.self, forKey: key) {
+        if let b = probe(Bool.self, forKey: key) { return b }
+        if let i = probe(Int.self, forKey: key) { return i != 0 }
+        if let s = probe(String.self, forKey: key) {
             let lower = s.lowercased()
             if lower == "true" || lower == "1" { return true }
             if lower == "false" || lower == "0" { return false }
@@ -44,13 +52,39 @@ extension KeyedDecodingContainer {
         return defaultValue
     }
 
-    /// Legado rules may be objects or JSON strings (double-encoded during backup/export)
+    /// Legado rules may be objects or JSON strings (double-encoded during backup/export).
+    ///
+    /// A missing, null or blank rule is legitimately absent and returns nil quietly. A rule
+    /// that is present but decodes neither way is a malformed source: it still returns nil,
+    /// so one bad rule does not reject the whole source, but the reason is logged.
     func decodeRule<T: Decodable>(_ type: T.Type, forKey key: Key) -> T? {
-        if let obj = try? decodeIfPresent(T.self, forKey: key) { return obj }
-        if let str = try? decodeIfPresent(String.self, forKey: key),
-           let data = str.data(using: .utf8),
-           let obj = try? JSONDecoder().decode(T.self, from: data) { return obj }
-        return nil
+        let objectError: Error
+        do {
+            return try decodeIfPresent(T.self, forKey: key)
+        } catch {
+            objectError = error
+        }
+        guard let text = probe(String.self, forKey: key) else {
+            // Some exporters write an unset rule as `[]`; that is absent, not malformed.
+            if probe([String].self, forKey: key)?.isEmpty == true { return nil }
+            AppLogger.parse("Book source rule is neither an object nor a JSON string", error: objectError, context: [
+                "key": key.stringValue,
+                "type": String(describing: T.self),
+            ], level: .warning)
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        do {
+            return try JSONDecoder().decode(T.self, from: Data(trimmed.utf8))
+        } catch {
+            AppLogger.parse("Book source rule string is not valid rule JSON", error: error, context: [
+                "key": key.stringValue,
+                "type": String(describing: T.self),
+                "head": String(trimmed.prefix(120)),
+            ], level: .warning)
+            return nil
+        }
     }
 }
 
@@ -249,7 +283,9 @@ struct BookSource: Identifiable, Codable {
     var bookSourceUrl: String = ""
     var bookSourceGroup: String = ""
 
-    var cleanedBookSourceURL: String {
+    var cleanedBookSourceURL: String { Self.cleanedURL(bookSourceUrl) }
+
+    static func cleanedURL(_ bookSourceUrl: String) -> String {
         // Java's `URL(spec)`, which Legado resolves against, drops leading and trailing
         // whitespace: 品书斋子 (YCK 1331) has a `bookSourceUrl` that ends in a space.
         let withoutFragment = bookSourceUrl.firstIndex(of: "#").map { String(bookSourceUrl[..<$0]) }
@@ -351,7 +387,8 @@ struct BookSource: Identifiable, Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id               = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        // Legado sources carry no id; ours do. Anything else gets a fresh one, as before.
+        id               = c.probe(UUID.self, forKey: .id) ?? UUID()
         bookSourceName   = c.safeString(forKey: .bookSourceName)
         bookSourceUrl    = c.safeString(forKey: .bookSourceUrl)
         bookSourceGroup  = c.safeString(forKey: .bookSourceGroup)
@@ -415,58 +452,6 @@ extension BookSource {
         else { return fallback }
         return keyword
     }
-}
-
-struct OnlineBook: Identifiable, Codable, Sendable {
-    var id = UUID()
-    var name: String
-    var author: String
-    var intro: String
-    var coverUrl: String
-    var bookUrl: String
-    var tocUrl: String  // TOC page URL (may be identical to bookUrl)
-    var wordCount: String
-    var lastChapter: String
-    var kind: String  // Category / tag
-    var sourceId: UUID
-    var sourceName: String
-    var runtimeVariables: [String: String]? = nil
-    /// The page this book was read from when a search or discover page turned out to be the
-    /// book's own page (Legado `SearchBook.infoHtml`). The detail stage reads it instead of
-    /// requesting `bookUrl` again — which, for a page a POST search answered, is not the same
-    /// page. Never stored, as in Legado (`@Ignore`): not encoded, so a cached result has none.
-    var infoHtml: String? = nil
-    /// The detail page this book was read from, when its TOC URL is that page (Legado
-    /// `BaseBook.tocHtml`, which `BookInfo.analyzeBookInfo` sets when `tocUrl == baseUrl`): the
-    /// TOC stage reads the chapters from it instead of requesting the page again
-    /// (`detailPage`). Never stored, as in Legado (`@Ignore`).
-    var tocHtml: String? = nil
-
-    private enum CodingKeys: String, CodingKey {
-        case id, name, author, intro, coverUrl, bookUrl, tocUrl, wordCount, lastChapter, kind
-        case sourceId, sourceName, runtimeVariables
-    }
-
-    /// The detail page to hand this book's TOC stage (`fetchTOCPackage(…detailPage:)`).
-    var detailPage: BookDetailPage? {
-        guard let tocHtml, !tocHtml.isEmpty else { return nil }
-        return BookDetailPage(url: bookUrl, html: tocHtml)
-    }
-
-    func withInfoHTML(_ html: String) -> OnlineBook {
-        var book = self
-        book.infoHtml = html
-        return book
-    }
-}
-
-/// A book's detail page as the detail stage read it: `url` is the book's URL, `html` the page.
-/// Legado's `WebBook.getChapterListAwait` reads a TOC whose URL is the book's own from this page
-/// (`book.bookUrl == book.tocUrl && tocHtml`), after `preUpdateJs` had its chance to change the
-/// TOC URL, so the TOC stage compares the URL it ends up with.
-struct BookDetailPage: Sendable {
-    let url: String
-    let html: String
 }
 
 enum OnlineBookContentKind: Equatable, Sendable {
@@ -607,6 +592,7 @@ enum OnlineBookContentInference {
         let json = text[text.index(before: comma.upperBound)...]
         guard let data = json.data(using: .utf8) else { return nil }
         // Many options are JS object literals rather than JSON; those name no kind here.
+        // convention-allow: silent-try a JS object literal is expected here and names no kind
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
@@ -627,6 +613,7 @@ enum OnlineBookContentInference {
             let rawBase64 = String(text[base64Start..<base64End])
             let decodedBase64 = rawBase64.removingPercentEncoding ?? rawBase64
             if let data = Data(base64Encoded: decodedBase64),
+               // convention-allow: silent-try a payload that is not a JSON object names no kind
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 payloads.append(json)
             }
@@ -760,6 +747,7 @@ enum OnlineBookContentInference {
               let json = BookSourceRuntimeStateStore.shared
                   .sourceVariableJSON(for: sourceURL),
               let data = json.data(using: .utf8),
+              // convention-allow: silent-try a source's variable may be any string; only a JSON object carries mode markers
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return [] }
 
@@ -810,105 +798,6 @@ enum OnlineBookValidationSelector {
     /// source's declared type made sources pass here that Legado checks on another book.
     static func firstBook(in books: [OnlineBook]) -> OnlineBook? {
         books.first { !$0.bookUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
-}
-
-// MARK: - Online Chapter Reference
-
-struct OnlineChapterRef: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var index: Int
-    var title: String
-    var url: String
-    var isVolume: Bool = false
-    var isVip: Bool = false
-    var isPay: Bool = false
-    /// What the source's `ruleToc.updateTime` read for this row — legado keeps it as
-    /// `BookChapter.tag` — shown verbatim under the title in 目錄. A source writes whatever it
-    /// likes there (「2024-05-01」, 「卷一 | 3小時前」), so it stays text. Nil when the source
-    /// has no such rule or the rule read nothing, which also keeps a list from a source
-    /// without one encoding exactly as before.
-    var updateTime: String? = nil
-    /// Set by builds up to 3.0.0 (136) whenever a chapter was cached; nothing sets it now,
-    /// and nothing decides by it — the cached file is the record (`isChapterCached`). Lists
-    /// saved before still carry it, and the refresh carries it over, so no list is written
-    /// again just to drop it.
-    var cachedFilename: String? = nil
-    var runtimeVariables: [String: String]? = nil
-    var audioStartSeconds: Double? = nil
-    var audioDurationSeconds: Double? = nil
-    /// Local PDF books: how many document pages this chapter covers. Books saved
-    /// before PDF support leave this unset.
-    var pdfPageCount: Int? = nil
-}
-
-extension OnlineChapterRef {
-    private enum CodingKeys: String, CodingKey {
-        case id, index, title, url, isVolume, isVip, isPay, updateTime, cachedFilename
-        case runtimeVariables, audioStartSeconds, audioDurationSeconds, pdfPageCount
-    }
-
-    /// Stored property defaults do not apply to synthesized Decodable. Older
-    /// chapter records predate the volume/payment flags and media metadata, so
-    /// decode those missing fields using the same defaults as newly created refs.
-    /// Defining this in an extension preserves the existing memberwise initializer.
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        index = try values.decode(Int.self, forKey: .index)
-        title = try values.decode(String.self, forKey: .title)
-        url = try values.decode(String.self, forKey: .url)
-        isVolume = try values.decodeIfPresent(Bool.self, forKey: .isVolume) ?? false
-        isVip = try values.decodeIfPresent(Bool.self, forKey: .isVip) ?? false
-        isPay = try values.decodeIfPresent(Bool.self, forKey: .isPay) ?? false
-        updateTime = try values.decodeIfPresent(String.self, forKey: .updateTime)
-        cachedFilename = try values.decodeIfPresent(String.self, forKey: .cachedFilename)
-        runtimeVariables = try values.decodeIfPresent([String: String].self, forKey: .runtimeVariables)
-        audioStartSeconds = try values.decodeIfPresent(Double.self, forKey: .audioStartSeconds)
-        audioDurationSeconds = try values.decodeIfPresent(Double.self, forKey: .audioDurationSeconds)
-        pdfPageCount = try values.decodeIfPresent(Int.self, forKey: .pdfPageCount)
-    }
-
-    var sanitizedContentURL: String {
-        RuleEngine.sanitizeExtractedURL(url)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var hasLoadableContentURL: Bool {
-        !sanitizedContentURL.isEmpty
-    }
-
-    var shouldRenderAsVolumeSeparator: Bool {
-        isVolume || hasStrongVolumeSeparatorTitle || (!hasLoadableContentURL && hasVolumeSeparatorTitle)
-    }
-
-    var hasVolumeSeparatorTitle: Bool { Self.isVolumeSeparatorTitle(title) }
-
-    /// Whether a chapter title reads as a volume heading rather than a chapter. Shared with
-    /// the AI book summaries, which group chapters by volume.
-    static func isVolumeSeparatorTitle(_ rawTitle: String) -> Bool {
-        let title = ReaderHTMLUtilities.compactTitle(rawTitle)
-        guard !title.isEmpty else { return false }
-        if Self.strongVolumeSeparatorTitles.contains(title)
-            || ["正文", "番外卷", "番外"].contains(title) {
-            return true
-        }
-        // The pattern needs a leading 第 and a 卷; checking both first keeps the two regex
-        // compilations below off the ordinary chapter title, asked once per chapter.
-        if title.hasPrefix("第"), title.contains("卷"),
-           title.range(of: #"^第[0-9一二三四五六七八九十百千万]+卷"#, options: .regularExpression) != nil,
-           title.range(of: #"[章节章回][0-9一二三四五六七八九十百千万]*"#, options: .regularExpression) == nil {
-            return true
-        }
-        return false
-    }
-
-    private var hasStrongVolumeSeparatorTitle: Bool {
-        Self.strongVolumeSeparatorTitles.contains(ReaderHTMLUtilities.compactTitle(title))
-    }
-
-    private static var strongVolumeSeparatorTitles: Set<String> {
-        ["作品相关", "作品相關", "正文卷"]
     }
 }
 
@@ -1000,12 +889,12 @@ extension BookSource {
             || (urlContainsRuntimeTemplate(url) && !Self.isLegacyPostSearchURL(url))
     }
 
+    /// A `{{…}}` template; the captured group is the expression.
+    private static let runtimeTemplateRegex = try! NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#)
+
     private func urlContainsRuntimeTemplate(_ url: String) -> Bool {
         guard url.contains("{{") else { return false }
-        guard let regex = try? NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#) else {
-            return false
-        }
-
+        let regex = Self.runtimeTemplateRegex
         let nsRange = NSRange(url.startIndex..., in: url)
         return regex.matches(in: url, range: nsRange).contains { match in
             guard let range = Range(match.range(at: 1), in: url) else { return false }

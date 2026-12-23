@@ -418,7 +418,8 @@ extension ReaderView {
                 bookId: bookId,
                 origin: origin,
                 toc: tocPackage,
-                readingFrom: .init(chapterIndex: oldIndex, position: livePosition)
+                readingFrom: .init(chapterIndex: oldIndex, position: livePosition,
+                                   offsetSpace: readerSessionCoordinator?.navigator.offsetSpace)
             )
         }
         try Task.checkCancellation()
@@ -559,7 +560,11 @@ extension ReaderView {
         // chapter (`revalidateTOCOnceForFailures`), and that must already mean the new index.
         // The store has saved a mapped place before announcing; this one is the exact one.
         reopenOnStoredChapterList(at: moved)
-        Task { await dependencies.readingPositionStore.save(moved, for: bookId.uuidString) }
+        let offsetSpace = readerSessionCoordinator?.navigator.offsetSpace
+        Task {
+            await dependencies.readingPositionStore.save(moved, for: bookId.uuidString, arrival: .resting,
+                                                         offsetSpace: offsetSpace)
+        }
     }
 
     /// 換源 to a 來源配置 for a book read from elsewhere: the work's 來源配置 copy — the one kept
@@ -1143,46 +1148,59 @@ extension ReaderView {
             offsets = offsets?.droppingNarrationPrefix(startCharOffset)
         }
 
-        ttsNarrationOffsets = offsets
-        ttsChapterIndex = chapterIndex
-        ttsPendingChapterIndex = nil
         let anchor = startCharOffset > 0
             ? CoreTextReadingPosition(spineIndex: chapterIndex, charOffset: startCharOffset)
             : .chapterStart(chapterIndex)
+        let narrationTitle = chapterTitle(forSpineIndex: chapterIndex).converted(to: settings.textConversion)
+        let nowPlayingBookTitle = ttsNowPlayingBookTitle(chapterTitle: narrationTitle)
+        // Whether or not the start goes ahead, nothing is being prepared any more.
+        ttsCoordinator.setPreparationNotice(nil)
         // ⟐ ttsSwitch — measuring the 下一章 pile-up before changing anything. See
         // TTSChapterSwitchTrace for what each field separates.
         TTSChapterSwitchTrace.span(target: chapterIndex) { step in
-            setActiveTTSAnchor(anchor, alignReader: shouldSyncReader)
-            step("align")
-            ensureChapterReady(chapterIndex: chapterIndex, priority: .jump)
-            step("ensure")
-            prepareNextTTSChapter(after: chapterIndex)
-            step("prepare")
-            // Resolved here, not in the engine: only the reader knows which book is open,
-            // and the cast is per book. Empty when 多角色朗讀 is off, which is also what
-            // tells the engines not to split the chapter at quote boundaries at all.
-            refreshTTSRoleCast(sampleText: text)
-            ttsCoordinator.setPreparationNotice(nil)
-            ttsCoordinator.speak(
+            // The chapter is committed only once the audio session is active. iOS can still
+            // refuse it after a call; the chapter being read then stays, here as in the engine,
+            // so the play after the call does not read one chapter while following another.
+            let started = ttsCoordinator.speak(
                 text: text,
-                title: chapterTitle(forSpineIndex: chapterIndex).converted(to: settings.textConversion),
-                bookTitle: ttsNowPlayingBookTitle,
+                title: narrationTitle,
+                bookTitle: nowPlayingBookTitle,
                 author: ttsNowPlayingAuthor,
-                artwork: ttsNowPlayingArtwork(),
+                artwork: ttsNowPlayingArtwork(bookTitle: nowPlayingBookTitle),
                 pronunciationHints: hints,
                 speakerAttributions: openingAnalysedThrough.map {
                     ttsSpeakerAttributions(opening: dialogue, analysedThrough: $0, droppingPrefix: sliceOffset, text: text)
                 } ?? dialogue.map {
                     ttsSpeakerAttributions(for: $0, droppingPrefix: sliceOffset, textLength: (text as NSString).length)
+                },
+                commit: {
+                    step("activate")
+                    ttsNarrationOffsets = offsets
+                    ttsChapterIndex = chapterIndex
+                    ttsPendingChapterIndex = nil
+                    setActiveTTSAnchor(anchor, alignReader: shouldSyncReader)
+                    step("align")
+                    ensureChapterReady(chapterIndex: chapterIndex, priority: .jump)
+                    step("ensure")
+                    prepareNextTTSChapter(after: chapterIndex)
+                    step("prepare")
+                    // Resolved here, not in the engine: only the reader knows which book is
+                    // open, and the cast is per book. Empty when 多角色朗讀 is off, which is also
+                    // what tells the engines not to split the chapter at quote boundaries at all.
+                    refreshTTSRoleCast(sampleText: text)
                 }
             )
             step("speak")
+            guard started else { return }
             if let wholeChapterRequest {
                 switchToWholeChapterAnalysis(wholeChapterRequest, chapterIndex: chapterIndex)
             }
             ttsCoordinator.refreshNowPlayingForSystemSurfaces()
             step("nowPlaying")
         }
+        // True even when the session refused the start: its error is on screen, and the lock
+        // screen's ⏭ (`onNextTrackRequested`) must not fall back to skipping a sentence of
+        // the chapter still loaded.
         return true
     }
 
@@ -1551,33 +1569,6 @@ extension ReaderView {
     func narrationForTTSChapter(_ chapterIndex: Int) -> TTSNarrationUnit {
         guard spineChapters.indices.contains(chapterIndex) else {
             return TTSNarrationUnit(text: "")
-        }
-        // The legacy delegate may retain chapter zero from its startup even
-        // after the browser owns that chapter. Its offsets are not browser offsets.
-        let browserOwnsChapter = (epubRenderer.engine as? BrowserLayoutPageEngine)?
-            .choice(for: chapterIndex)?.isBrowser == true
-        // A translated layout reads its source text through `chapterText` below: narration
-        // stays on the book's own words and in the offsets every position uses.
-        if let engine = epubRenderer.engine,
-           usesCoreTextEPUB,
-           !browserOwnsChapter,
-           let layout = engine.layouts[chapterIndex],
-           layout.translation == nil,
-           layout.attributedString.length > 0 {
-            let hints = TTSPronunciationAnnotator.hints(
-                in: layout.attributedString,
-                lexicons: activePublicationSession?.pronunciationLexicons ?? [],
-                bookLanguage: activePublicationSession?.language
-            )
-            let source = layout.attributedString.string
-            let narration = Self.narratableText(from: source)
-            return TTSNarrationUnit(
-                text: narration,
-                pronunciationHints: hints,
-                // This is the text the reader actually laid out, so the cleanup the
-                // narration went through is exactly what the highlight has to undo.
-                sourceOffsets: TTSNarrationOffsetMap(narration: narration, source: source)
-            )
         }
         // Browser semantics carry their own source ranges. Keep this text in
         // chapter UTF-16 coordinates; the speech chunker trims spoken chunks.

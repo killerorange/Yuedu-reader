@@ -1,88 +1,12 @@
 import Foundation
 
-struct ImportedTTSSource: Identifiable, Codable, Equatable {
-    let id: String
-    let name: String
-    let urlTemplate: String
-    let headers: [String: String]
-    let loginUi: String?
-    let loginUrl: String?
-    let loginCheckJs: String?
-    /// Legado `HttpTTS.jsLib`: shared helper functions the `url` rule may call. Upstream
-    /// injects it into the scope of every rule evaluation (`BaseSource.evalJS`), which is why
-    /// nothing else needs to be executed to make those helpers exist.
-    let jsLib: String?
-    let contentType: String?
-    let concurrentRate: String?
-    /// Legado `HttpTTS.lastUpdateTime`: the author-declared update stamp, in milliseconds.
-    /// Used only to tell 「更新」 from 「已有」 in the import confirmation list. `0` means the
-    /// JSON declared none — see `TTSSourceJSONParser` for what it substitutes there.
-    let lastUpdateTime: Int64
-
-    init(
-        name: String,
-        urlTemplate: String,
-        sourceID: String? = nil,
-        headers: [String: String] = [:],
-        loginUi: String? = nil,
-        loginUrl: String? = nil,
-        loginCheckJs: String? = nil,
-        jsLib: String? = nil,
-        contentType: String? = nil,
-        concurrentRate: String? = nil,
-        lastUpdateTime: Int64 = 0
-    ) {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = urlTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.name = trimmedName.isEmpty ? "TTS" : trimmedName
-        self.urlTemplate = trimmedURL
-        self.headers = headers
-        self.loginUi = loginUi
-        self.loginUrl = loginUrl
-        self.loginCheckJs = loginCheckJs
-        self.jsLib = jsLib
-        self.contentType = contentType
-        self.concurrentRate = concurrentRate
-        self.lastUpdateTime = lastUpdateTime
-        let stableID = sourceID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.id = stableID?.isEmpty == false ? stableID! : "\(self.name)|\(trimmedURL)"
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, urlTemplate, headers
-        case loginUi, loginUrl, loginCheckJs, jsLib, contentType, concurrentRate
-        case lastUpdateTime
-    }
-
-    /// Hand-written so a field added after release stays readable. The persisted form is one
-    /// `[ImportedTTSSource]` blob decoded with `try?`, so a single missing key would throw and
-    /// take *every* imported voice source with it — the synthesised decoder requires each
-    /// non-optional key to be present, including ones older builds never wrote.
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
-        urlTemplate = try container.decode(String.self, forKey: .urlTemplate)
-        headers = try container.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
-        loginUi = try container.decodeIfPresent(String.self, forKey: .loginUi)
-        loginUrl = try container.decodeIfPresent(String.self, forKey: .loginUrl)
-        loginCheckJs = try container.decodeIfPresent(String.self, forKey: .loginCheckJs)
-        jsLib = try container.decodeIfPresent(String.self, forKey: .jsLib)
-        contentType = try container.decodeIfPresent(String.self, forKey: .contentType)
-        concurrentRate = try container.decodeIfPresent(String.self, forKey: .concurrentRate)
-        // Absent in anything stored before the import confirmation list shipped. `0` reads as
-        // "no declared stamp", which is exactly what those records are.
-        lastUpdateTime = try container.decodeIfPresent(Int64.self, forKey: .lastUpdateTime) ?? 0
-    }
-}
-
 enum TTSSourceJSONParserError: LocalizedError {
     case noSources
 
     var errorDescription: String? {
         switch self {
         case .noSources:
-            return "No usable TTS sources were found in the JSON file"
+            return localized("檔案裡沒有可用的語音源")
         }
     }
 }
@@ -99,7 +23,9 @@ enum TTSSourceJSONParser {
         let parsedAt = Int64(Date().timeIntervalSince1970 * 1000)
         var seen = Set<String>()
         let sources = items.compactMap { dictionary -> ImportedTTSSource? in
-            guard let url = firstString(in: dictionary, keys: ["url", "ttsUrl", "sourceUrl"]),
+            // Not `sourceUrl`: that is a Legado RSS source's address, and reading it here took an
+            // RSS pack picked in 語音源設定 as 語音源 (FB-325). HttpTTS spells it `url`.
+            guard let url = firstString(in: dictionary, keys: ["url", "ttsUrl"]),
                   !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return nil
             }
@@ -310,36 +236,6 @@ enum DirectChapterAudioResolver {
             }
         }
         return nil
-    }
-
-    /// Heuristic that decides whether a fetched chapter is actually an audiobook
-    /// stream rather than prose. Aggregation sources serve audiobooks under a
-    /// text (`bookSourceType == 0`) source, so the only reliable signal is the
-    /// content itself: a single audio direct link with essentially no body text.
-    /// Mirrors `MangaChapterParser.looksLikeMangaContent` (strip the media
-    /// reference + markup, confirm little prose remains).
-    static func looksLikeAudioContent(_ content: String) -> Bool {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, request(from: trimmed) != nil else { return false }
-
-        var residual = trimmed
-        for candidate in candidates(from: trimmed) where isAudioCandidate(candidate) {
-            residual = residual.replacingOccurrences(of: candidate, with: "")
-        }
-        // Strip <audio> elements, any remaining markup, leftover URLs and Legado
-        // option objects, then check that almost nothing (prose) is left over.
-        for pattern in [
-            #"(?is)<audio\b[^>]*>.*?</audio>"#,
-            #"(?is)<audio\b[^>]*/?>"#,
-            #"<[^>]+>"#,
-            #"https?://[^\s<>"']+"#,
-            #"\{[^}]*\}"#,
-        ] {
-            residual = residual.replacingOccurrences(
-                of: pattern, with: "", options: .regularExpression)
-        }
-        residual = residual.trimmingCharacters(in: .whitespacesAndNewlines)
-        return residual.count <= 16
     }
 
     private static func candidates(from content: String) -> [String] {
@@ -567,7 +463,7 @@ final class CustomHTTPProvider: TTSAudioProvider {
 
     func audioData(for text: String, title: String, rate: Float) async throws -> Data {
         // One read: the template, the source and the headers belong to the same voice.
-        let settings = GlobalSettings.snapshot
+        let settings = GlobalSettingsSnapshot.current
         if var request = DirectChapterAudioResolver.request(from: text) {
             for (field, value) in settings.httpTtsHeaders {
                 if request.value(forHTTPHeaderField: field) == nil {
@@ -767,7 +663,8 @@ final class CustomHTTPProvider: TTSAudioProvider {
         engine.sourceBridge.putLoginInfoHandler = { info in
             if let d = info.data(using: .utf8),
                let dict = try? JSONSerialization.jsonObject(with: d) as? [String: String] {
-                LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: dict)
+                let previous = LoginManager.shared.getLoginInfo(sourceUrl: sourceId)
+                LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: TTSLoginScript.keepingSourceValues(dict, from: previous))
             }
         }
         engine.sourceBridge.removeLoginInfoHandler = {
@@ -809,12 +706,14 @@ final class CustomHTTPProvider: TTSAudioProvider {
             LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: info)
         }
 
+        TTSLoginScript.moveEarlierSourceValues(sourceId: sourceId)
         engine.sourceBridge.getKeyValueHandler = { key in
-            LoginManager.shared.getLoginInfo(sourceUrl: sourceId)?[key]
+            LoginManager.shared.getLoginInfo(sourceUrl: sourceId)?[TTSLoginScript.sourceValueKey(key)]
         }
         engine.sourceBridge.putKeyValueHandler = { key, value in
             var info = LoginManager.shared.getLoginInfo(sourceUrl: sourceId) ?? [:]
-            info[key] = value
+            info[TTSLoginScript.sourceValueKey(key)] = value
+            info[TTSLoginScript.earlierValuesMovedKey] = "1"
             LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: info)
         }
 

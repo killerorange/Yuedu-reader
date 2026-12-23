@@ -1,7 +1,11 @@
 import YueduCoreText
 import Foundation
 import SwiftSoup
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// EPUB implementation of `BrowserLayoutResourceProviding`. Wraps the same
 /// `PublicationSession` + `EPUBStyleResolver` machinery the legacy engine uses
@@ -9,6 +13,7 @@ import UIKit
 @MainActor
 final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
     var declaredLanguage: String? { session.language }
+    var honorsPageBreaks: Bool { true }
 
     private let session: PublicationSession
     private let resourceAdapter: ReadiumBookResourceAdapter
@@ -28,6 +33,19 @@ final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
     }
 
     var chapterCount: Int { session.chapters.count }
+    var progressBasis: BookReadingProgress.Basis { .chapterSizes }
+    /// The chapter's entry in the archive, uncompressed; the sizes the book's spine cache kept
+    /// where it has them.
+    func chapterDataSize(at index: Int) async -> Int {
+        if let cached = session.cachedChapterByteSizes, cached.indices.contains(index) { return cached[index] }
+        do {
+            return try await session.chapterDataSize(at: index)
+        } catch {
+            // Progress counts the chapter as empty; its pages still lay out.
+            AppLogger.error("Chapter size could not be read for progress", error: error, context: ["spine": index])
+            return 0
+        }
+    }
 
     /// Debug aid: how many CSS entries the manifest reading order declares.
     func manifestCSSCount() -> Int {
@@ -103,7 +121,7 @@ final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
 
     // MARK: - Images
 
-    func prefetchImages(forChapter index: Int, html: String, renderWidth: CGFloat) async -> [String: UIImage] {
+    func prefetchImages(forChapter index: Int, html: String, renderWidth: CGFloat) async -> [String: PlatformImage] {
         guard session.chapters.indices.contains(index) else { return [:] }
         let sources: Set<String>
         do {
@@ -115,7 +133,7 @@ final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
                             context: ["spine": "\(index)", "error": "\(error)"])
             return [:]
         }
-        var images: [String: UIImage?] = [:]
+        var images: [String: PlatformImage?] = [:]
         // NOTE: the root background-image is deliberately NOT collected here.
         // It is paint-only (never affects layout), and scanning the stylesheets
         // for it meant a SECOND parser deciding what the source string is —
@@ -128,7 +146,7 @@ final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
         return images.compactMapValues { $0 }
     }
 
-    func loadImage(forChapter index: Int, source src: String, renderWidth: CGFloat) async -> UIImage? {
+    func loadImage(forChapter index: Int, source src: String, renderWidth: CGFloat) async -> PlatformImage? {
         guard session.chapters.indices.contains(index) else { return nil }
         let chapterHref = session.chapters[index].href
         // `data:` and `http(s)` are NOT publication resources, and a browser
@@ -137,6 +155,7 @@ final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
         // a hard timeout, and it rasterizes SVG data URIs through the shared
         // WebView rasterizer. Reused rather than re-implemented so the reader
         // keeps ONE remote/inline image path.
+        #if os(iOS)
         if OnlineImageLoader.canLoad(src) {
             let image = await OnlineImageLoader.load(src: src, renderWidth: renderWidth)
             if image == nil {
@@ -144,13 +163,24 @@ final class EPUBBrowserLayoutResourceAdapter: BrowserLayoutResourceProviding {
             }
             return image
         }
+        #else
+        // macOS gap, not a second image path: `OnlineImageLoader` (SVG through the WebView
+        // rasterizer, 段評 bubbles) is not in the Mac target yet, so a `data:` or `http(s)`
+        // image in an EPUB draws as missing on the Mac. Delete this branch when the loader
+        // joins the Mac target (Technotes/MacAppPlan-2026-12-14.md).
+        let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let scheme = ["data:", "http://", "https://"].first(where: { trimmed.hasPrefix($0) }) {
+            AppLogger.render("[BrowserLayout] loadImage: inline or remote image not on macOS yet spine=\(index) scheme=\(scheme)")
+            return nil
+        }
+        #endif
         guard let url = requestURL(forSource: src, chapterHref: chapterHref) else {
             AppLogger.render("[BrowserLayout] loadImage: unresolvable source spine=\(index) prefix=\(src.prefix(60))")
             return nil
         }
         do {
             let response = try await resourceAdapter.response(for: url)
-            guard let image = UIImage(data: response.data) else {
+            guard let image = PlatformImage(pixelSizedData: response.data) else {
                 AppLogger.render("[BrowserLayout] loadImage: undecodable image spine=\(index) bytes=\(response.data.count) url=\(url.lastPathComponent)")
                 return nil
             }

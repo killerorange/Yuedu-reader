@@ -127,13 +127,31 @@ final class HostedCollectionListController<Item: Hashable & Sendable, Row: View>
         }
         let layout = UICollectionViewCompositionalLayout.list(using: configuration)
 
-        let collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: layout)
-        collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        let collectionView = HostedListCollectionView(frame: view.bounds, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
         // Rows own their controls (checkbox, switch, menus); a cell-level selection
         // highlight would fire on every tap between them.
         collectionView.allowsSelection = false
         collectionView.keyboardDismissMode = .onDrag
+        collectionView.onSafeAreaInsetsChange = { [weak self] in self?.insetBottomToVisibleHeight() }
+        // The guide's top is this view's bottom while no keyboard is docked, not the safe
+        // area's, so it only ever means the keyboard.
+        view.keyboardLayoutGuide.usesBottomSafeArea = false
+        // A guide nothing is constrained to never lays this view out again when the keyboard
+        // moves; this one does, inside the keyboard's own animation.
+        let keyboardEdge = UIView()
+        keyboardEdge.isHidden = true
+        keyboardEdge.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(keyboardEdge)
+        NSLayoutConstraint.activate([
+            keyboardEdge.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            keyboardEdge.widthAnchor.constraint(equalToConstant: 0),
+            keyboardEdge.heightAnchor.constraint(equalToConstant: 0),
+            keyboardEdge.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+        ])
+        // The collection view keeps one height (`viewDidLayoutSubviews`); this view shows
+        // the part of it the page gives the list.
+        view.clipsToBounds = true
         view.addSubview(collectionView)
         self.collectionView = collectionView
 
@@ -147,6 +165,46 @@ final class HostedCollectionListController<Item: Hashable & Sendable, Row: View>
             collectionView.dequeueConfiguredReusableCell(
                 using: registration, for: indexPath, item: item.item)
         }
+    }
+
+    /// SwiftUI resizes this view on every frame while the keyboard moves, and the keyboard
+    /// moves while the search bar comes and goes. For that bar transition the navigation bar
+    /// holds the presented bounds of the scroll view it tracks, so a collection view resized
+    /// with this view kept drawing at its old height — cut short over a blank band, then
+    /// snapping when the bar settled (FB-303). The collection view therefore keeps one height,
+    /// at least the window's, and the part of it below this view is a bottom inset.
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let bounds = view.bounds
+        let height = max(bounds.height, view.window?.bounds.height ?? 0)
+        let frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: height)
+        if collectionView.frame != frame {
+            collectionView.frame = frame
+        }
+        insetBottomToVisibleHeight()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        insetBottomToVisibleHeight()
+    }
+
+    /// Ends the scrollable area where this view ends, above this view's own bottom safe
+    /// area (what the collection view got when it was this view's size), or above a docked
+    /// keyboard where it covers that edge: a page may let the keyboard cover the list
+    /// (來源配置管理, 探索's source picker), and every row still scrolls into view.
+    private func insetBottomToVisibleHeight() {
+        guard let collectionView else { return }
+        var visibleBottom = view.bounds.maxY - view.safeAreaInsets.bottom
+        let keyboard = view.keyboardLayoutGuide.layoutFrame
+        // Empty until the guide is first laid out (measured on iOS 17.5).
+        if !keyboard.isEmpty {
+            visibleBottom = min(visibleBottom, keyboard.minY)
+        }
+        let bottom = collectionView.frame.maxY - visibleBottom - collectionView.safeAreaInsets.bottom
+        guard collectionView.contentInset.bottom != bottom else { return }
+        collectionView.contentInset.bottom = bottom
+        collectionView.verticalScrollIndicatorInsets.bottom = bottom
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -246,6 +304,16 @@ final class HostedCollectionListController<Item: Hashable & Sendable, Row: View>
         cell.contentConfiguration = usesSystemMargins(item)
             ? configuration
             : configuration.margins(.all, 0)
+    }
+}
+
+/// Reports its safe-area changes, which move the bottom inset its controller keeps.
+private final class HostedListCollectionView: UICollectionView {
+    var onSafeAreaInsetsChange: (() -> Void)?
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        onSafeAreaInsetsChange?()
     }
 }
 

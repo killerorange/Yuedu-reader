@@ -1,4 +1,8 @@
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 import CoreText
 import YueduCoreText
 
@@ -27,6 +31,19 @@ enum BrowserReaderAttributes {
     }
 }
 
+/// How a page bitmap draws a template card that has glass panels (`ReviewCardImage`).
+///
+/// The system's glass samples what is behind it as it is shown, so it lives in a
+/// `ReviewCardGlassView` over the page, never in a bitmap. A bitmap under that view must leave
+/// the card out, or the glass would refract the card's own text.
+enum ReviewCardGlassDrawing: Sendable {
+    /// A page on screen: the card is left to its `ReviewCardGlassView`.
+    case liveViews
+    /// A picture of the page that no view sits on — curl back pages, cover-transition and
+    /// auto-read snapshots: the card is drawn over a still stand-in for its glass.
+    case baked
+}
+
 /// Reader-only rule decorations; HTML/CSS backgrounds/borders and all glyphs are drawn in the package.
 enum ReaderDisplayListDrawer {
     /// - Parameters:
@@ -45,13 +62,23 @@ enum ReaderDisplayListDrawer {
         let spans = highlightSpans ?? HighlightLineSpans(list.items)
         let base = context.ctm
         func paint(_ part: DisplayList) {
-            part.draw(in: context, skipAuthoredBackgroundPaint: skipAuthoredBackgroundPaint, textPaintPhase: textPaintPhase) { line, text, context in
+            part.draw(in: context, skipAuthoredBackgroundPaint: skipAuthoredBackgroundPaint,
+                      textPaintPhase: textPaintPhase, textDecoration: { line, text, context in
                 let fragments = RegexHighlightDecorationRenderer.horizontalFragments(line: line, origin: .zero,
                     attributedString: text, range: NSRange(location: 0, length: text.length))
                 guard !fragments.isEmpty else { return }
                 spans.paint(fragments, local: context.ctm, base: base, origin: origin, context: context)
-            }
+            }, hostDecoration: { fill, context in
+                #if os(iOS)
+                guard let bubble = fill.hostDecoration?.value as? ReaderDialogueBubblePaint else { return }
+                ReaderDialogueBubbleRenderer.draw(bubble, borderBox: fill.rect.rawValue,
+                                                  position: fill.fragmentPosition, context: context)
+                #endif
+                // The Mac app has no 對話氣泡 yet: its configuration splits no paragraph
+                // (`BrowserLayoutConfigInputs.makeConfiguration`).
+            })
         }
+        #if os(iOS)
         guard list.items.contains(where: { $0.reviewCardGlass != nil }) else { return paint(list) }
         // The list paints in order and a picture ends the run of text before it, so painting
         // it in pieces around each card paints the same page.
@@ -68,9 +95,15 @@ enum ReaderDisplayListDrawer {
             run.append(item)
         }
         paint(DisplayList(items: run))
+        #else
+        // Comment cards come from online sources, which the Mac app does not have yet
+        // (Technotes/MacAppPlan-2026-12-14.md), so no list there holds one.
+        paint(list)
+        #endif
     }
 }
 
+#if os(iOS)
 extension DisplayItem {
     /// The card and where it is, when this item is a comment card with glass panels.
     var reviewCardGlass: (image: ReviewCardImage, rect: CGRect)? {
@@ -79,6 +112,7 @@ extension DisplayItem {
         return (card, item.rect.rawValue)
     }
 }
+#endif
 
 /// One decoration box per highlighted segment per visual line.
 ///

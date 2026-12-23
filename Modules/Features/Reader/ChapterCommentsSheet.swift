@@ -17,6 +17,8 @@ struct ChapterCommentsSheet: View {
         _model = StateObject(wrappedValue: model)
     }
 
+    @State private var detent = CommentSheetSizing.openingDetent
+
     var body: some View {
         NavigationStack {
             ChapterCommentsList(model: model)
@@ -26,12 +28,100 @@ struct ChapterCommentsSheet: View {
                             .accessibilityLabel(localized("關閉"))
                             .accessibilityIdentifier("chapterComments.close")
                     }
+                    ToolbarItem(placement: .topBarTrailing) { CommentSheetSizeButton(detent: $detent) }
                 }
         }
+        .modifier(CommentSheetSizing(detent: $detent))
         // 評論列表's style: the theme's, as the reader wears it.
         .environment(\.commentListLook, GlobalSettings.shared.commentListLook)
         // A clip goes quiet with the list it was started from.
         .onDisappear { CommentVoicePlayer.shared.stop() }
+    }
+}
+
+/// 使用 App 內建評論列表 on, a 來源配置's comment page that no installed module reads: said in the
+/// app's list, in the list's own chrome, rather than opened as the source's page — on means the
+/// app draws every source's comments (maintainer, 2026-11-24). Off opens the page again.
+struct UnreadableSourceCommentsSheet: View {
+    /// The bubble's or card's own title, as the source's page would have been headed.
+    let title: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var detent = CommentSheetSizing.openingDetent
+
+    var body: some View {
+        NavigationStack {
+            ContentUnavailableView {
+                UnavailableLabel(localized("沒有模組能讀這個評論頁"), systemImage: "text.bubble")
+            } description: {
+                Text(localized("要看來源配置自己的網頁，請到 氣泡設定 關閉「使用 App 內建評論列表」。"))
+            }
+            .accessibilityIdentifier("chapterComments.unreadableSource")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(PageBackgroundView(scope: .global, base: DSColor.background).ignoresSafeArea())
+            .navigationTitle(title.isEmpty ? localized("評論") : title)
+            .toolbarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: { Image(systemName: "xmark").accessibilityHidden(true) }
+                        .accessibilityLabel(localized("關閉"))
+                        .accessibilityIdentifier("chapterComments.close")
+                }
+                ToolbarItem(placement: .topBarTrailing) { CommentSheetSizeButton(detent: $detent) }
+            }
+        }
+        .modifier(CommentSheetSizing(detent: $detent))
+    }
+}
+
+/// The comment list's two heights (feedback #117): half the screen, with the page still in
+/// sight above it, or all of it. It opens at 氣泡設定 › 評論列表開啟大小; the grabber and the
+/// toolbar's button switch it. In half, the list scrolls rather than growing the sheet, so a
+/// reader can read down the comments and keep the page in view.
+///
+/// Only where a sheet can be half: an iPad's regular width shows a form sheet, which takes no
+/// detents, and an accessibility text size gets the whole height to read in.
+struct CommentSheetSizing: ViewModifier {
+    @Binding var detent: PresentationDetent
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @MainActor static var openingDetent: PresentationDetent {
+        GlobalSettings.shared.commentsOpenFullScreen ? .large : .medium
+    }
+
+    func body(content: Content) -> some View {
+        let halves = Self.allowsHalf(sizeClass: sizeClass, dynamicTypeSize: dynamicTypeSize)
+        content
+            .presentationDetents(halves ? [.medium, .large] : [.large], selection: $detent)
+            .presentationDragIndicator(halves ? .visible : .hidden)
+            .presentationContentInteraction(.scrolls)
+            .onAppear { if !halves { detent = .large } }
+    }
+
+    static func allowsHalf(sizeClass: UserInterfaceSizeClass?, dynamicTypeSize: DynamicTypeSize) -> Bool {
+        sizeClass != .regular && !dynamicTypeSize.isAccessibilitySize
+    }
+}
+
+/// 全螢幕 / 半螢幕 in the comment list's toolbar: the grabber's switch, for a reader who does not
+/// drag it and for VoiceOver, which cannot. Hidden where the sheet has only one height.
+struct CommentSheetSizeButton: View {
+    @Binding var detent: PresentationDetent
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        if CommentSheetSizing.allowsHalf(sizeClass: sizeClass, dynamicTypeSize: dynamicTypeSize) {
+            let isFull = detent == .large
+            Button {
+                withAnimation { detent = isFull ? .medium : .large }
+            } label: {
+                Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .accessibilityHidden(true)
+            }
+            .accessibilityLabel(localized(isFull ? "半螢幕" : "全螢幕"))
+            .accessibilityIdentifier("chapterComments.size")
+        }
     }
 }
 
@@ -119,10 +209,9 @@ private struct ChapterCommentsList: View {
                         .commentVoiceAction(comment, shown: !hidden.contains(.voice))
                         .accessibilityIdentifier("chapterComments.card")
                         .reviewRow()
-                        .task {
-                            // The last row on screen: the next page.
-                            if index == model.comments.count - 1 { await model.loadMore() }
-                        }
+                        // The last row on screen: the next page.
+                        .onAppear { model.rowAppeared(at: index) }
+                        .onDisappear { model.rowDisappeared(at: index) }
                     // A row of its own: inside the card, which VoiceOver reads as one, it
                     // could not be reached.
                     if model.parent == nil, let thread = model.thread,
@@ -139,7 +228,9 @@ private struct ChapterCommentsList: View {
                         .reviewRow()
                     }
                 }
-                if model.isLoadingMore {
+                // There for as long as the thread goes on, not put in when a page's read starts:
+                // `ChapterCommentsModel.isLoadingMore`.
+                if model.hasMore {
                     ProgressView()
                         .accessibilityLabel(localized("讀取中"))
                         .frame(maxWidth: .infinity)
@@ -234,4 +325,8 @@ private struct CommentRepliesPage: View {
 #Preview("段評：找不到") {
     ChapterCommentsSheet(model: ChapterCommentsModel(heading: "「你們是蟲子。」", paragraphID: "7", findThread: { nil },
                                                      readPage: { _, _, _, _ in [] }))
+}
+
+#Preview("來源評論頁：沒有模組能讀") {
+    UnreadableSourceCommentsSheet(title: "段評")
 }

@@ -91,6 +91,49 @@ final class ReaderChromeAccessibilityUITests: XCTestCase {
         XCTAssertTrue(problems.isEmpty, problems.joined(separator: "\n") + "\n" + app.debugDescription)
     }
 
+    @MainActor
+    func testCurlTapsChangeTheVisibleChapterBody() throws {
+        let app = try launch(extra: ["-reset-reading-settings", "-yd_page_turn_style", "仿真翻書", "-yd_scroll_mode", "NO"])
+        try openFromLibrary(app)
+        let body = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "測試閱讀器工具列")).firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 30), app.debugDescription)
+        func visibleBody() throws -> Data {
+            let image = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+            let width = CGFloat(image.width), height = CGFloat(image.height)
+            let rect = CGRect(x: width * 0.1, y: height * 0.2, width: width * 0.8, height: height * 0.6)
+            let crop = try XCTUnwrap(image.cropping(to: rect.integral))
+            return try XCTUnwrap(UIImage(cgImage: crop).pngData())
+        }
+        let first = try visibleBody()
+        var previous = first
+        let next = app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.55))
+        for page in 2...12 {
+            if page == 5 {
+                XCUIDevice.shared.press(.home)
+                XCTAssertTrue(XCUIApplication(bundleIdentifier: "com.apple.springboard").wait(for: .runningForeground, timeout: 5))
+                app.activate()
+                // activate() can return while SpringBoard is still scaling the window.
+                // Wait for the actual page pixels to be back before delivering a tap.
+                let restoredImage = previous
+                let restored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    (try? visibleBody()) == restoredImage
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 10), .completed)
+            }
+            let priorText = body.label
+            next.tap()
+            let landed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                body.exists && body.label != priorText
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [landed], timeout: 5), .completed)
+
+            let current = try visibleBody()
+            XCTAssertNotEqual(current, first, "Page \(page) still displays the opening page")
+            XCTAssertNotEqual(current, previous, "Page \(page) still displays the previous page")
+            previous = current
+        }
+    }
+
     /// 探索 › a section of the home › the book's page › 立即閱讀: the reader pushed onto 探索's stack
     /// (the maintainer's recording, 2026-10-20).
     @MainActor
@@ -144,9 +187,14 @@ final class ReaderChromeAccessibilityUITests: XCTestCase {
         let railButton = app.buttons["書架"].firstMatch
         for _ in 0..<6 where !(tabButton.exists || railButton.exists) {
             // In the navigation bar on an iPhone; in the toolbar's side rail on the Duo.
+            // iOS 17.5's bar gives it no `BackButton` identifier, only the previous page's
+            // title (「Chrome Source」), so there it is the bar's first button.
             let back = app.buttons["BackButton"].firstMatch
-            guard back.waitForExistence(timeout: 5) else { break }
-            back.tap()
+            let barBack = app.navigationBars.buttons.firstMatch
+            let found = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in back.exists || barBack.exists },
+                                                  object: nil)
+            guard XCTWaiter.wait(for: [found], timeout: 5) == .completed else { break }
+            (back.exists ? back : barBack).tap()
         }
         rootTab(app, "書架").tap()
         let book = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
@@ -177,6 +225,28 @@ final class ReaderChromeAccessibilityUITests: XCTestCase {
         capsule.tap()
         XCTAssertTrue(app.buttons["reader_book_card_details"].firstMatch.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(changeSource.exists, app.debugDescription)
+    }
+
+    @MainActor
+    func testExpiredChapterShowsSourceReasonAndCanRefreshAfterLogin() throws {
+        let file = directory.appendingPathComponent("book_sources.json")
+        var sources = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        sources[0]["ruleContent"] = ["content": "<js>if (src.startsWith('{')) throw new Error(JSON.parse(src).detail); java.getString('id.content@html')</js>"]
+        sources[0]["loginUrl"] = Self.fixture + "/login"
+        try JSONSerialization.data(withJSONObject: sources).write(to: file)
+        let reset = Self.fixture + "/reset?token=" + token
+        _ = try Data(contentsOf: XCTUnwrap(URL(string: reset + "&expired=1")))
+        let app = try launch()
+        try openFromLibrary(app)
+        let reason = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "登录已失效")).firstMatch
+        XCTAssertTrue(reason.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(app.buttons["來源配置登入"].isHittable)
+        attachScreenshot(app, named: "章節登入失效")
+        _ = try Data(contentsOf: XCTUnwrap(URL(string: reset)))
+        app.buttons["重試"].tap()
+        let body = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "測試閱讀器工具列")).firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 30), app.debugDescription)
     }
 
     /// AI 助手 and AI 翻譯 are in the bottom bar's 更多 — a native menu from iOS 18, a sheet of

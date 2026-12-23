@@ -4,45 +4,12 @@ import UIKit
 import WebKit
 
 // MARK: - Search Engines
-enum SearchEngine: String, CaseIterable, Identifiable {
-    case google = "Google"
-    case baidu = "百度"
-    case bing = "Bing"
-
-    var id: String { rawValue }
-    var searchURL: String {
-        switch self {
-        case .google: return "https://www.google.com/search?q="
-        case .baidu: return "https://www.baidu.com/s?wd="
-        case .bing: return "https://www.bing.com/search?q="
-        }
-    }
-    var startURL: String {
-        switch self {
-        case .google: return "https://www.google.com"
-        case .baidu: return "https://www.baidu.com"
-        case .bing: return "https://www.bing.com"
-        }
-    }
-    var icon: String {
-        switch self {
-        case .google: return "G"
-        case .baidu: return "百"
-        case .bing: return "B"
-        }
-    }
+extension SearchEngine {
     var color: Color {
         switch self {
         case .google: return .blue
         case .baidu: return Color(red: 0.1, green: 0.4, blue: 0.9)
         case .bing: return Color(red: 0.0, green: 0.5, blue: 0.7)
-        }
-    }
-    var faviconURL: String {
-        switch self {
-        case .google: return "https://www.google.com/favicon.ico"
-        case .baidu: return "https://www.baidu.com/favicon.ico"
-        case .bing: return "https://www.bing.com/favicon.ico"
         }
     }
 }
@@ -382,7 +349,12 @@ private let extractChaptersJS = """
 
 // MARK: - Browser State
 class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
-    let webView: WKWebView
+    /// Made by the first page loaded, then the same one for the rest of the session, so the page
+    /// and its history stay as they were left. Not made with the state: the root view makes the
+    /// state at launch, and a `WKWebView` starts a WebContent process on the main thread as it is
+    /// made — a 0.53 s launch hang on an iPhone 13 Pro (Crashlytics d489216c) for a browser the
+    /// reader may never open. Until it exists the published state reads as no page.
+    @Published private(set) var webView: WKWebView?
 
     @Published var isLoading = false
     @Published var canGoBack = false
@@ -396,24 +368,32 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     /// an escape hatch for one stubborn site, not a global preference.
     @Published var usesDesktopSite = false
 
-    override init() {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        let prefs = WKWebpagePreferences()
-        prefs.allowsContentJavaScript = true
-        config.defaultWebpagePreferences = prefs
-        webView = WKWebView(frame: .zero, configuration: config)
-        super.init()
-        webView.navigationDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
-        webView.customUserAgent = SourceWebIdentity.phoneUserAgent
-        observeWebView()
+    /// The web view a page is loaded into, made the first time. Called only where a page is loaded
+    /// (`load`, `navigateAndExtract`), never from a view's `body`: making it publishes its state.
+    private func webViewForLoading() -> WKWebView {
+        if let webView { return webView }
+        let made = SourcePerfTrace.span("browser.webView.create", "main=\(Thread.isMainThread)") {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let prefs = WKWebpagePreferences()
+            prefs.allowsContentJavaScript = true
+            config.defaultWebpagePreferences = prefs
+            let webView = WKWebView(frame: .zero, configuration: config)
+            webView.navigationDelegate = self
+            webView.allowsBackForwardNavigationGestures = true
+            // 電腦版網頁 can be chosen on the start page, before there is a web view.
+            SourceWebIdentity.apply(desktop: usesDesktopSite, to: webView)
+            return webView
+        }
+        webView = made
+        observe(made)
+        return made
     }
 
     /// WebKit's own answers, current for every navigation — including the ones a page
     /// makes within itself (`history.pushState`, a hash change), which never reach
     /// `didFinish`. Read only there, ‹ stayed disabled on such pages.
-    private func observeWebView() {
+    private func observe(_ webView: WKWebView) {
         webView.publisher(for: \.canGoBack).assign(to: &$canGoBack)
         webView.publisher(for: \.canGoForward).assign(to: &$canGoForward)
         webView.publisher(for: \.isLoading).assign(to: &$isLoading)
@@ -434,7 +414,7 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
             }
         }
         guard let url = URL(string: s) else { return }
-        webView.load(URLRequest(url: url))
+        webViewForLoading().load(URLRequest(url: url))
     }
 
     /// Accepts the server's certificate, as Legado's WebViews do (`ServerTrustPolicy`).
@@ -456,9 +436,11 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
         decisionHandler(.allow, preferences)
     }
 
-    func goBack() { webView.goBack() }
-    func goForward() { webView.goForward() }
-    func reload() { webView.reload() }
+    // Before the first page there is nothing to go back to, forward to, reload or stop.
+    func goBack() { webView?.goBack() }
+    func goForward() { webView?.goForward() }
+    func reload() { webView?.reload() }
+    func stopLoading() { webView?.stopLoading() }
 
     /// Re-asks the site as a desktop browser. Some sites answer a phone with an app-download page
     /// and nothing else — bot.n.cn is one — which left this browser with no way through.
@@ -467,6 +449,8 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     func setDesktopSite(_ desktop: Bool) {
         guard usesDesktopSite != desktop else { return }
         usesDesktopSite = desktop
+        // Without a web view yet, the first page is made with this identity.
+        guard let webView else { return }
         SourceWebIdentity.apply(desktop: desktop, to: webView)
         webView.reload()
     }
@@ -481,6 +465,8 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func extractContentPayload(completion: @escaping (String, String, String) -> Void) {
+        // No page has been loaded: nothing to read.
+        guard let webView else { completion(pageTitle, "", ""); return }
         webView.evaluateJavaScript(contentExtractPayloadJS) { [weak self] result, _ in
             let fallbackTitle = self?.pageTitle ?? "未知書名"
             guard
@@ -494,7 +480,31 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
                 return
             }
 
-            let rawText = payload.text
+            let title = ReaderHTMLUtilities.displayText(
+                fromHTMLFragment: payload.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? fallbackTitle
+                    : payload.title
+            )
+            Task { @MainActor in
+                let content = await Self.cleanPageText(payload.text)
+                completion(title, content, payload.html)
+            }
+        }
+    }
+
+    /// The text WebKit read off a page, tidied for a book: lines trimmed, blank lines and the
+    /// cleaner's ads dropped. Off the main thread: it walks every line of the page, and the JS
+    /// completions that call it run on the main thread (回饋中心 #322's follow-up).
+    @concurrent
+    nonisolated static func cleanPageText(
+        _ raw: String,
+        clean: @Sendable (String) -> String = { BookSourceFetcher.cleanChapterContent($0) }
+    ) async -> String {
+        SourcePerfTrace.span(
+            "browser.pageText", "chars=\(raw.utf16.count) main=\(Thread.isMainThread)", thresholdMs: 5,
+            measuresCPU: true
+        ) {
+            let trimmed = raw
                 .components(separatedBy: .newlines)
                 .map { line -> String in
                     var s = line
@@ -504,42 +514,31 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
                 }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .joined(separator: "\n")
-            let content = BookSourceFetcher.cleanChapterContent(rawText)
-            let title = ReaderHTMLUtilities.displayText(
-                fromHTMLFragment: payload.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? fallbackTitle
-                    : payload.title
-            )
-            completion(title, content, payload.html)
+            return clean(trimmed)
         }
     }
 
     private func extractTextContent(completion: @escaping (String, String) -> Void) {
+        guard let webView else { completion(pageTitle, ""); return }
         webView.evaluateJavaScript("document.title") { [weak self] t, _ in
             let title = ReaderHTMLUtilities.displayText(
                 fromHTMLFragment: (t as? String) ?? (self?.pageTitle ?? "未知書名")
             )
-            self?.webView.evaluateJavaScript(contentExtractJS) { text, _ in
-                let raw = ((text as? String) ?? "")
-                    .components(separatedBy: .newlines)
-                    .map { line -> String in
-                        var s = line
-                        while let f = s.first, f == " " || f == "\t" || f == "\r" { s.removeFirst() }
-                        while let l = s.last, l == " " || l == "\t" || l == "\r" { s.removeLast() }
-                        return s
-                    }
-                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                    .joined(separator: "\n")
-                let content = BookSourceFetcher.cleanChapterContent(raw)
-                completion(title, content)
+            webView.evaluateJavaScript(contentExtractJS) { text, _ in
+                let raw = (text as? String) ?? ""
+                Task { @MainActor in
+                    let content = await Self.cleanPageText(raw)
+                    completion(title, content)
+                }
             }
         }
     }
 
     /// Extract chapter links (syncs cookies to URLSession before parsing).
     func extractChapterLinks(completion: @escaping ([WebChapterItem]) -> Void) {
+        guard let webView else { completion([]); return }
         syncCookiesToURLSession {
-            self.webView.evaluateJavaScript(extractChaptersJS) { result, _ in
+            webView.evaluateJavaScript(extractChaptersJS) { result, _ in
                 guard let jsonStr = result as? String,
                       let data = jsonStr.data(using: .utf8),
                       let arr = try? JSONDecoder().decode([WebChapterItem].self, from: data)
@@ -561,7 +560,8 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
         prefs.allowsContentJavaScript = true
         config.defaultWebpagePreferences = prefs
         let bgWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
-        bgWebView.customUserAgent = webView.customUserAgent
+        // The browser's own identity, without making the browser's web view for it.
+        bgWebView.customUserAgent = SourceWebIdentity.userAgent(desktop: usesDesktopSite)
 
         let handler = BackgroundWebViewHandler(targetWebView: bgWebView, js: contentExtractJS) { text in
             let cleaned = BookSourceFetcher.cleanChapterContent(text)
@@ -577,25 +577,26 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     func navigateAndExtract(url: URL, retryCount: Int = 0) async -> String {
         let result = await withTaskGroup(of: String.self) { group in
             let operation: @MainActor @Sendable () async -> String = {
-                self.webView.load(URLRequest(url: url))
+                let webView = self.webViewForLoading()
+                webView.load(URLRequest(url: url))
 
                 // Wait for page load (max 12 seconds)
                 for _ in 0..<24 {
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    if !self.webView.isLoading { break }
+                    if !webView.isLoading { break }
                 }
 
                 // Allow JS rendering to settle
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
 
                 // Scroll to trigger lazy loading
-                _ = try? await self.webView.evaluateJavaScript(
+                _ = try? await webView.evaluateJavaScript(
                     "window.scrollTo(0,document.body.scrollHeight);")
                 try? await Task.sleep(nanoseconds: 800_000_000)
-                _ = try? await self.webView.evaluateJavaScript("window.scrollTo(0,0);")
+                _ = try? await webView.evaluateJavaScript("window.scrollTo(0,0);")
                 try? await Task.sleep(nanoseconds: 300_000_000)
 
-                return (try? await self.webView.evaluateJavaScript(contentExtractJS)) as? String ?? ""
+                return (try? await webView.evaluateJavaScript(contentExtractJS)) as? String ?? ""
             }
             group.addTask(operation: operation)
             // Timeout task (15 seconds)
@@ -623,9 +624,7 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     /// Syncs cookies to URLSession.
     func syncCookiesToURLSession(completion: @escaping () -> Void) {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            for cookie in cookies {
-                HTTPCookieStorage.shared.setCookie(cookie)
-            }
+            CookieStore.keep(cookies)
             DispatchQueue.main.async { completion() }
         }
     }
@@ -787,13 +786,16 @@ struct BrowserPage: View {
 
     var body: some View {
         ZStack {
-            // BrowserState owns the WKWebView and keeps its page while 探索 is in front.
+            // BrowserState owns the WKWebView and keeps its page while 探索 is in front; it is
+            // made by the first page opened, so the start page shows before there is one.
             // Only the surface on top belongs in the hit/accessibility tree; a covered
             // WKWebView can claim the controls drawn over it.
-            WebViewRepresentable(webView: browser.webView)
-                .opacity(showsPage ? 1 : 0)
-                .allowsHitTesting(showsPage)
-                .accessibilityHidden(!showsPage)
+            if let webView = browser.webView {
+                WebViewRepresentable(webView: webView)
+                    .opacity(showsPage ? 1 : 0)
+                    .allowsHitTesting(showsPage)
+                    .accessibilityHidden(!showsPage)
+            }
             if !showsPage {
                 BrowserStartPage(
                     onOpen: { open($0) },
@@ -981,6 +983,9 @@ struct BrowserPage: View {
                 }
             }
         } else {
+            // The page the text is read from: tidying it runs off the main thread, and the
+            // reader may have moved on to another page by the time it is done.
+            let sourceURL = browser.currentURL
             browser.extractContentPayload { title, content, html in
                 guard content.count >= 200 else {
                     isExtracting = false
@@ -995,7 +1000,7 @@ struct BrowserPage: View {
                         content: html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? content : html,
                         title: displayTitle,
                         author: "網路",
-                        sourceURL: browser.currentURL,
+                        sourceURL: sourceURL,
                         format: .plainText
                     )
                     isExtracting = false
@@ -1099,7 +1104,7 @@ struct BrowserPage: View {
                 .accessibilityLabel(localized("清除"))
             } else {
                 Button {
-                    if browser.isLoading { browser.webView.stopLoading() } else { browser.reload() }
+                    if browser.isLoading { browser.stopLoading() } else { browser.reload() }
                 } label: {
                     Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
                         .font(DSFont.body)

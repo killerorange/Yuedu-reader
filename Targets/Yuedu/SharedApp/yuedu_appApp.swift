@@ -11,7 +11,7 @@ struct yuedu_appApp: App {
     @StateObject private var bookStore = BookStore(
         legacyReaderSettingsDefaults: .standard,
         offShelfReadRecordsDefaults: .standard,
-        readingGenres: .shared
+        readingGenres: ReadingGenreRecorder.shared
     )
     @StateObject private var subscriptionStore = SubscriptionStore.shared
     @StateObject private var bookSourceDeepLinkHandler = BookSourceDeepLinkHandler()
@@ -150,6 +150,9 @@ struct yuedu_appApp: App {
         // A shelf of the test's own, before anything reads `BookStore.shared`.
         if let layout = Self.argument(after: "-seed-shelf") {
             BookStoreTestSeed.writeShelf(layout)
+        }
+        if let path = Self.argument(after: "-seed-local-book") {
+            BookStoreTestSeed.writeLocalBook(from: path)
         }
         // AI 推薦 as before its first run (8f): no stored list, so the row offers 產生推薦.
         if ProcessInfo.processInfo.arguments.contains("-reset-ai-recommendations") {
@@ -300,6 +303,7 @@ struct yuedu_appApp: App {
                     ICloudSyncManager.shared.bind(bookStore: bookStore)
                     SharedImportQueueDrainer.shared.bind(bookStore: bookStore)
                     WebDAVManager.shared.bind(bookStore: bookStore)
+                    LocalBackupManager.shared.bind(bookStore: bookStore)
                     DiagnosticScale.publish(bookStore: bookStore, reason: "launch")
                     // What an earlier 清除封面快取 deleted, or a cover download that failed then
                     // (feedback #116).
@@ -321,6 +325,13 @@ struct yuedu_appApp: App {
                     // Prime the WebView cookie mirror before the first source request
                     // needs it, so no fetch pays a cold WebKit round trip.
                     WebViewCookieMirror.shared.start()
+                    // Web logins saved by 3.0.3 and earlier carry every site's cookies (FB-312).
+                    BookSourceStore.shared.whenLoaded { library in
+                        let voices = GlobalSettings.shared.importedTTSSources
+                        Task(priority: .utility) {
+                            await SourceWebLoginCookies.repairOnce(bookSources: library, ttsSources: voices)
+                        }
+                    }
                     // Finish any book-source imports the Share Extension queued
                     // (it can only stash the payload; the merge must happen here).
                     Task { await SharedImportQueueDrainer.shared.drain() }
@@ -341,6 +352,11 @@ struct yuedu_appApp: App {
                     Task { await WebDAVIndexCoordinator.shared.attach(store: bookStore.remoteRecords) }
                     // Unified library 3d: empty covers and descriptions fill in the foreground, on Wi-Fi.
                     bookStore.metadataFill.setActive(scenePhase == .active)
+                    // The image reader follows the source's declared type; books an image-only
+                    // chapter moved there through 3.0.2 go back (feedback #251).
+                    BookSourceStore.shared.whenLoaded { [bookStore] _ in
+                        Task { await bookStore.returnTextDeclaredComicsToTextReader() }
+                    }
                     // Seamless iCloud: merge with the cloud on launch, then look for new chapters.
                     launchOwnsChapterRefresh = true
                     syncThenRefreshChapters(syncReason: GlobalSettings.shared.iCloudAutoSync ? "launch" : nil)
@@ -382,7 +398,13 @@ struct yuedu_appApp: App {
                     // RSS refresh were only ever set at launch.
                     RSSNotificationManager.shared.updateBadge(unreadCount: RSSStore.shared.totalUnreadCount())
                     RSSBackgroundRefresh.shared.schedule()
-                case .active: DiagnosticLog.shared.noteBecameActive()
+                    // Its backup starts in a task, after this handler has queued the shelf
+                    // save below, and waits for queued writes to land
+                    // (`BookStore.queuedWritesLanded`).
+                    WebDAVAutoSync.shared.sceneEnteredBackground()
+                case .active:
+                    DiagnosticLog.shared.noteBecameActive()
+                    WebDAVAutoSync.shared.sceneBecameActive()
                 default: break
                 }
                 // Inactive, not only background: the app switcher kills the app

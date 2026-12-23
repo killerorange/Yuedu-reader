@@ -5,7 +5,7 @@ extension ReaderView {
 
     /// Only the bottom panel is drawn here — the top chrome is a real `.toolbar`
     /// (`modernToolbarContent`), which on iOS 26 already renders as floating glass
-    /// controls.
+    /// controls and before it stands on the bar's own background (`readerTopBarBackground`).
     ///
     /// The glass follows the *system* appearance, not the reader theme, so a
     /// night-theme page under a light system would get light chrome. Pin the
@@ -98,7 +98,7 @@ extension ReaderView {
     /// gesture.
     private var modernTitleButton: some View {
         Button {
-            showModernBookCard = true
+            openModernBookCard()
         } label: {
             VStack(spacing: 0) {
                 Text(modernBookTitle)
@@ -130,7 +130,7 @@ extension ReaderView {
 
     private var modernCoverButton: some View {
         Button {
-            showModernBookCard = true
+            openModernBookCard()
         } label: {
             modernCoverThumbnail
         }
@@ -143,38 +143,28 @@ extension ReaderView {
         // off the trailing edge of the screen on iOS 27. The card filling the popover's
         // whole width is what keeps the two side margins equal; see
         // `DSLayout.readerModernBookCardMaxWidth`.
+        //
+        // A plain system popover, its own surface included. Both zooms look done in
+        // ~0.4 s, but UIKit only finishes the one out of the cover ~1.0 s after it
+        // starts and the one back ~1.2 s after it starts (iOS 27.2 simulator, Debug).
+        // A blank popover here, without `preferredColorScheme`, measured the same.
+        // Until the dismissal finishes `showModernBookCard` is still true; see
+        // `openModernBookCard` for what a tap in that window does.
         .popover(isPresented: $showModernBookCard, arrowEdge: .bottom) {
             modernBookCard
                 // Keep it a popover on iPhone too — the card belongs to the cover it
                 // hangs off, which a sheet would break.
                 .presentationCompactAdaptation(.popover)
-                // The popover's own surface — corners and arrow included, which is
-                // why the card itself paints nothing. On iOS 26 this is the same
-                // glass the 現代 bottom bar wears, with 自定義's panelFill fading in
-                // as 透明度 drops; a flat `panelFill` is what it was before, and what
-                // it still is with 毛玻璃 off. A plain rectangle because the popover
-                // does the clipping.
-                .presentationBackground {
-                    Color.clear.floatingSurfaceBackground(
-                        in: Rectangle(),
-                        fill: modernPalette.panelFill
-                    )
-                }
-                // `.popover` has no `onDismiss`, so the card's own disappearance is the
-                // dismissal signal the deferred route waits on. Deliberately a real
-                // lifecycle callback, not a timer.
+                // `.popover` has no `onDismiss`; the card's disappearance is the real
+                // dismissal the deferred route waits on. After a tap outside it comes when
+                // UIKit finishes that ~1.2 s dismissal; an action asks for the card to close
+                // without animation, which iOS 27 honours, so there it is at once (see
+                // `closeModernBookCard`).
                 .onDisappear(perform: presentDeferredModernBookCardRoute)
-                // A presentation starts again from the system appearance, so the whole
-                // popover is told the reader's: the card's system colours, the surface in
-                // `presentationBackground` above, and the popover's own glass under it.
-                // The preference stops at the popover — the reader behind it and the app
-                // outside keep the device's appearance (checked on iOS 17.5, 26.5, 27.2).
-                //
-                // It has to be the preference, not `.environment(\.colorScheme)`: the
-                // environment reaches SwiftUI's views only, and on iOS 27 the popover's
-                // glass follows the presentation's UIKit trait, so the card sat on light
-                // grey glass over a night page for as long as it was open (FB-239; the
-                // environment was feedback #78's fix, enough on iOS 26.5 at the time).
+                // The popover starts from the system appearance, so it is told the
+                // reader's. The preference, not `.environment(\.colorScheme)`: on iOS 27
+                // the popover's glass follows the presentation's UIKit trait, and stayed
+                // light over a night page (FB-239). It stops at the popover.
                 .preferredColorScheme(readerColorScheme)
         }
     }
@@ -242,30 +232,60 @@ extension ReaderView {
                 // is why running the action in the same turn as `showModernBookCard = false`
                 // left 聽書 (then in the card) dead: the card slid back into the thumbnail and
                 // no panel came up.
-                // Retain the route and let the popover's real dismissal run it.
                 ReaderSecondaryAction(id: action.id, icon: action.icon, label: action.label, isLocked: action.isLocked) {
-                    modernBookCardPresentation.select(.secondary(action.id))
-                    showModernBookCard = false
+                    closeModernBookCard(opening: .secondary(action.id))
                 }
             },
             palette: modernPalette,
-            // Same deferral as the actions above: `ReaderBookSearchView` is a sheet, and a
-            // sheet asked for while the popover is still dismissing never appears.
-            onOpenSearch: {
-                modernBookCardPresentation.select(.search)
-                showModernBookCard = false
-            },
-            onOpenDetail: book == nil ? nil : {
-                modernBookCardPresentation.select(.bookDetail)
-                showModernBookCard = false
-            }
+            // `ReaderBookSearchView` is a sheet too.
+            onOpenSearch: { closeModernBookCard(opening: .search) },
+            onOpenDetail: book == nil ? nil : { closeModernBookCard(opening: .bookDetail) }
         )
+    }
+
+    /// Closes the book card for one of its actions; the popover's real dismissal opens
+    /// `route` (`presentDeferredModernBookCardRoute`).
+    ///
+    /// Without animation. Animated, the card looks gone in ~0.4 s but UIKit finishes the
+    /// dismissal only ~1.2 s in, and the page waited for that: ~1.45 s from the tap to
+    /// its first frame. Closed in place, the dismissal finishes in the same turn and the
+    /// page starts ~0.24 s after the tap, still sliding up as usual (iOS 27.2 simulator).
+    /// iOS 26.5 ignores the request: the popover still dismisses animated and finishes
+    /// ~0.9 s after the tap, the same as without it, and the page still opens then.
+    /// The wait for the real dismissal stays: asked for in the same turn, the page was
+    /// dropped even with the card closed in place, unless it lost its own animation too.
+    private func closeModernBookCard(opening route: ReaderModernBookCardRoute) {
+        modernBookCardPresentation.select(route)
+        withTransaction(\.disablesAnimations, true) {
+            showModernBookCard = false
+        }
+    }
+
+    /// Opens the book card from the cover or 書名.
+    ///
+    /// After the card closes, `showModernBookCard` stays true until UIKit finishes the
+    /// popover's dismissal — ~1.2 s after the card starts closing, ~0.8 s after it looks
+    /// gone (iOS 27.2) — so setting it again in that window changed nothing and the tap
+    /// was lost: the cover looked dead. The tap is kept instead and the card opens again
+    /// from that same real dismissal. While the card is open its dimming view takes every
+    /// tap, so the flag being set here can only mean that tail. An action the card is
+    /// already on its way to open wins over reopening it.
+    func openModernBookCard() {
+        guard showModernBookCard else {
+            showModernBookCard = true
+            return
+        }
+        if modernBookCardPresentation.pendingRoute == nil {
+            modernBookCardPresentation.select(.reopen)
+        }
     }
 
     /// Opens whatever the 現代 book card was asked for, once the popover is actually gone.
     func presentDeferredModernBookCardRoute() {
         guard let route = modernBookCardPresentation.consumeAfterDismissal() else { return }
         switch route {
+        case .reopen:
+            showModernBookCard = true
         case .bookDetail:
             openWorkDetail()
         case .secondary(let id):
@@ -508,6 +528,7 @@ extension ReaderView {
         case .slide: return .slide
         case .cover: return .cover
         case .curl: return .curl
+        case .ripple: return .ripple
         case .none: return .fastFade
         }
     }
@@ -523,6 +544,9 @@ extension ReaderView {
         case .curl:
             settings.scrollMode = false
             settings.pageTurnStyle = .curl
+        case .ripple:
+            settings.scrollMode = false
+            settings.pageTurnStyle = .ripple
         case .fastFade:
             settings.scrollMode = false
             settings.pageTurnStyle = .none
@@ -599,7 +623,8 @@ extension ReaderView {
 ///
 /// It draws its own Liquid Glass because a `.principal` toolbar item is the bar's
 /// title view and never gets the treatment on its own. Before iOS 26 there is no
-/// glass at all, so the title keeps the plain look it has always had there.
+/// glass: the bar's background is behind it, as behind the buttons beside it
+/// (`readerTopBarBackground`).
 private struct ReaderTitleCapsuleButtonStyle: PrimitiveButtonStyle {
     /// Nil when there is nothing to do on a long press.
     let onLongPress: (() -> Void)?
@@ -647,6 +672,37 @@ private struct ReaderTitleCapsuleButtonBody: View {
         } else {
             capsule.onTapGesture { configuration.trigger() }
         }
+    }
+}
+
+extension View {
+    /// What the reading menu's top bar stands on, in the reader theme's appearance.
+    ///
+    /// From iOS 26 each control carries its own glass, so the bar has no background. Older
+    /// systems draw the controls bare, and with the background hidden there too the page's
+    /// text ran through 書名, the source and 返回 (FB-299): they get the material the
+    /// bottom bar's capsules are made of there (`FrostedGlassBackground`). The bar's default
+    /// background is near white over a coloured page and did not match them. Inline, because
+    /// a reader opened full screen (iPad) otherwise keeps an empty large-title row, 52pt of
+    /// background over the page's first lines.
+    @ViewBuilder
+    func readerTopBarBackground(_ colorScheme: ColorScheme) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            toolbarBackground(.hidden, for: .navigationBar)
+                .toolbarColorScheme(colorScheme, for: .navigationBar)
+        } else {
+            toolbarBackground(.regularMaterial, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbarColorScheme(colorScheme, for: .navigationBar)
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        #else
+        toolbarBackground(.regularMaterial, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(colorScheme, for: .navigationBar)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 }
 

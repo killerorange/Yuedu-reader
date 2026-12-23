@@ -50,8 +50,17 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
     private struct DownloadTask {
         let id: UUID
         let task: Task<Void, Never>
+        let startedAt: ContinuousClock.Instant
+        let providerName: String
     }
     private var activeTasks: [Int: DownloadTask] = [:]
+    /// A second request for the segment playback is waiting on, sent when the first went
+    /// unanswered past `awaitedRequestHedgeDelay` (`hedgeAwaitedRequest`). Only ever the
+    /// current segment. Not counted against the pre-synthesis concurrency: it stands in for an
+    /// answer that is not coming, and lives only until one of the two answers.
+    private var hedgeTasks: [Int: DownloadTask] = [:]
+    /// The bound on playback's current wait for a segment; restarted for each one it waits on.
+    private var awaitedRequestWatch: Task<Void, Never>?
     /// A failed speculative request is retried only when playback actually needs it.
     private var failedPreloads: Set<Int> = []
     private var audioCache: [Int: Data] = [:]
@@ -59,6 +68,9 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
     /// Ruby-substituted text actually sent to the provider, derived from `segments`
     /// in one `map` so the two can never fall out of step.
     private var speechChunks: [String] = []
+    /// Which ends of each segment's clip meet another paragraph, derived from `segments`
+    /// with `speechChunks`. Every decode of a segment passes its entry (FB-280).
+    private var paragraphEdges: [TTSParagraphEdges] = []
     private var currentIndex = 0
     private var playbackToken = UUID()
     private var lastTitle = ""
@@ -93,14 +105,38 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
     private var preloadWindow: Int { max(3, maxConcurrentDownloads) }
     private var maxConcurrentDownloads = 2
     private let maxDownloadRetries = 2
+    /// Transport failures that sending the same text again can get past. A TLS failure is
+    /// one of them: it also happens mid-session on a host whose handshake normally works.
+    private static let transientTransportFailures: Set<URLError.Code> = [
+        .timedOut, .networkConnectionLost, .cannotConnectToHost, .secureConnectionFailed
+    ]
     // Read by paragraph. Larger than before so a normal paragraph is one continuous
     // request instead of being chopped at every sentence; still bounded to keep each
     // cloud-TTS request (and its first-audio latency) reasonable.
     private let targetChunkLength = 300
 
-    init(audioProvider: TTSAudioProvider? = nil) {
+    /// How long playback waits on a cloud voice's answer for the segment being listened for
+    /// before it asks a second time (`hedgeAwaitedRequest`).
+    ///
+    /// A guard against an external service holding one request without answering — FB-315:
+    /// 小米 MiMo left the chapter's first segment (and two preloads) unanswered until the
+    /// session's 30 s timeout, while the requests sent beside them came back and the retry
+    /// sent after the timeout came back at once. MiMo documents a per-account concurrency
+    /// limit and "delays or 429 under load" without numbers. Well above a normal answer:
+    /// the `⟐ ttsRequest slow` line records the real latencies. Delete when the cloud voices
+    /// stream (a stalled stream then shows as an idle timeout of seconds, not a whole segment).
+    nonisolated static let cloudAwaitedRequestHedgeDelay: Duration = .seconds(12)
+
+    /// `nil`: hedge only the voices `hedgesAwaitedRequests(for:)` names, after
+    /// `cloudAwaitedRequestHedgeDelay`. Tests pass a delay to hedge their probe provider.
+    private let awaitedRequestHedgeDelayOverride: Duration?
+    /// The bound for the narration unit being spoken; `nil` when this voice is not hedged.
+    private var awaitedRequestHedgeDelay: Duration?
+
+    init(audioProvider: TTSAudioProvider? = nil, awaitedRequestHedgeDelay: Duration? = nil) {
         self.injectedAudioProvider = audioProvider
         self.audioProvider = audioProvider ?? CustomHTTPProvider()
+        self.awaitedRequestHedgeDelayOverride = awaitedRequestHedgeDelay
         super.init()
     }
 
@@ -142,6 +178,9 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         }
         let family = Self.family(of: audioProvider)
         gapTrace = TTSParagraphGapTrace(engine: "http-\(family.rawValue)")
+        awaitedRequestHedgeDelay = isDirectChapterAudio ? nil
+            : awaitedRequestHedgeDelayOverride
+            ?? (Self.hedgesAwaitedRequests(for: family) ? Self.cloudAwaitedRequestHedgeDelay : nil)
         // An imported source can only voice an emotion through its own template.
         let deliveryAudible = family != .bookSource
             || CustomHTTPProvider.templateTakesDelivery(GlobalSettings.shared.httpTtsUrlTemplate)
@@ -175,6 +214,7 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         speechChunks = segments.map {
             TTSPronunciationSpeechText(text: $0.text, hints: $0.pronunciationHints).text
         }
+        paragraphEdges = TTSParagraphEdges.edges(of: segments, in: text)
         guard !segments.isEmpty else {
             ttsLog("[TTS][HTTPEngine] speak aborted no chunks")
             return
@@ -246,6 +286,15 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
             let success = audioPlayer.play()
             isPlaying = success
             ttsLog("[TTS][HTTPEngine] resume player success=\(success) currentTime=\(audioPlayer.currentTime)")
+            if !success {
+                // Stay paused where we were so the next play retries, instead of a state that
+                // is neither playing nor paused and ignores every later resume.
+                isPaused = true
+                resumePlaybackTime = resumeTime
+                endBackgroundTask()
+                onError?(TTSPlaybackError.playbackFailed(index: currentIndex))
+                return
+            }
         } else if let data = audioCache[currentIndex], resumeTime > 0.1 {
             // The player was gone but the chunk audio is still cached: rebuild and seek back to
             // where we paused instead of re-reading the sentence from the top.
@@ -385,6 +434,7 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         // keep-alive so the audio session keeps producing samples and iOS doesn't suspend
         // the app while locked (the "locks after a while, resumes on unlock" bug).
         startSilence()
+        watchAwaitedRequest(at: index, token: token)
 
         if activeTasks[index] != nil {
             pendingPlaybackIndex = index
@@ -502,6 +552,12 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         }
         guard activeTasks.count < maxConcurrentDownloads else { return }
 
+        activeTasks[index] = startRequest(at: index, token: token, priority: priority)
+    }
+
+    /// Sends one request for segment `index`. Its answer or failure comes back through
+    /// `handleDownloadedData` / `handleDownloadFailure`, which match it by its id.
+    private func startRequest(at index: Int, token: UUID, priority: DownloadPriority) -> DownloadTask {
         let requestID = UUID()
         let chunkText = speechChunks[index]
         let title = lastTitle
@@ -534,7 +590,130 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
             }
         }
 
-        activeTasks[index] = DownloadTask(id: requestID, task: task)
+        return DownloadTask(
+            id: requestID,
+            task: task,
+            startedAt: ContinuousClock.now,
+            providerName: audioProvider.displayName
+        )
+    }
+
+    // MARK: - Awaited request bound (FB-315)
+
+    /// Whether playback asks a voice a second time for the segment it is waiting on.
+    ///
+    /// The paid cloud voices only — Azure, OpenAI and MiMo, the services on `CloudTTSSession`:
+    /// each answers a whole segment in one non-streaming response, so a request the service
+    /// holds shows as nothing at all until the session's 30 s timeout. Not 微軟線上語音, whose
+    /// websocket streams the audio under its own transport bounds; not an imported source,
+    /// which may be the reader's own server, where a second request only doubles its work;
+    /// never direct chapter audio, which is a recording download, not synthesis.
+    nonisolated static func hedgesAwaitedRequests(for family: TTSVoiceFamily) -> Bool {
+        family.cloudService != nil
+    }
+
+    /// Starts the bound on playback's wait for segment `index`, replacing the previous one.
+    private func watchAwaitedRequest(at index: Int, token: UUID) {
+        awaitedRequestWatch?.cancel()
+        awaitedRequestWatch = nil
+        guard let delay = awaitedRequestHedgeDelay else { return }
+        awaitedRequestWatch = Task { [weak self] in
+            do {
+                // convention-allow: timing-wait bounds an external voice service's answer (FB-315), not a wait for state to settle
+                try await Task.sleep(for: delay)
+            } catch {
+                return // Cancelled: playback moved to another segment or stopped.
+            }
+            self?.hedgeAwaitedRequest(at: index, token: token)
+        }
+    }
+
+    /// Asks again for the segment playback is still waiting on. The first request stays out
+    /// — a slow answer is still an answer — and whichever of the two answers first plays;
+    /// `claimAnswer` cancels the other.
+    private func hedgeAwaitedRequest(at index: Int, token: UUID) {
+        guard token == playbackToken, isPlaying, !isPaused, !isWaitingForNextUnit,
+              currentIndex == index, audioCache[index] == nil,
+              let waitingOn = activeTasks[index], hedgeTasks[index] == nil else { return }
+        AppLogger.error(
+            "[TTS] 段落等候過久，再送一次同一段",
+            context: [
+                "index": index,
+                "provider": waitingOn.providerName,
+                "waitedMs": Self.milliseconds(ContinuousClock.now - waitingOn.startedAt),
+                "inFlight": activeTasks.count
+            ],
+            level: .warning
+        )
+        hedgeTasks[index] = startRequest(at: index, token: token, priority: .current)
+    }
+
+    /// Retires the request that answered for `index` — the segment's own or its hedge — and
+    /// cancels the other one. `nil` for an answer playback no longer wants.
+    private func claimAnswer(index: Int, requestID: UUID) -> DownloadTask? {
+        if activeTasks[index]?.id == requestID {
+            hedgeTasks.removeValue(forKey: index)?.task.cancel()
+            return activeTasks.removeValue(forKey: index)
+        }
+        if hedgeTasks[index]?.id == requestID {
+            activeTasks.removeValue(forKey: index)?.task.cancel()
+            return hedgeTasks.removeValue(forKey: index)
+        }
+        return nil
+    }
+
+    private enum FailureClaim {
+        /// The segment has no request left; the failure is playback's to handle.
+        case last
+        /// The segment's other request is still out, and its answer decides.
+        case otherStillOut
+        /// A request playback no longer wants.
+        case stale
+    }
+
+    /// Retires a request for `index` that failed.
+    private func claimFailure(index: Int, requestID: UUID) -> FailureClaim {
+        if activeTasks[index]?.id == requestID {
+            if let hedge = hedgeTasks.removeValue(forKey: index) {
+                // The hedge carries on as the segment's request.
+                activeTasks[index] = hedge
+                return .otherStillOut
+            }
+            activeTasks[index] = nil
+            return .last
+        }
+        if hedgeTasks[index]?.id == requestID {
+            hedgeTasks[index] = nil
+            return activeTasks[index] == nil ? .last : .otherStillOut
+        }
+        return .stale
+    }
+
+    /// A request slower than this is written to the diagnostics as `⟐ ttsRequest slow`, so a
+    /// report shows what a voice service's answers actually take.
+    private static let slowRequestThreshold: Duration = .seconds(6)
+
+    private func recordDuration(of request: DownloadTask, index: Int) -> Int {
+        let elapsed = ContinuousClock.now - request.startedAt
+        let ms = Self.milliseconds(elapsed)
+        if elapsed >= Self.slowRequestThreshold {
+            AppLogger.error(
+                "[TTS] ⟐ ttsRequest slow",
+                context: [
+                    "index": index,
+                    "ms": ms,
+                    "provider": request.providerName,
+                    "inFlight": activeTasks.count + hedgeTasks.count
+                ],
+                level: .notice
+            )
+        }
+        return ms
+    }
+
+    nonisolated private static func milliseconds(_ duration: Duration) -> Int {
+        let parts = duration.components
+        return Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
     }
 
     private func fetchAudioDataWithRetry(
@@ -544,11 +723,13 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         rate: Float,
         index: Int
     ) async throws -> Data {
-        // Edge returns explicit protocol/service failures. Surface them without the legacy
-        // imported-source retry delay; retrying an incompatible handshake cannot repair it.
-        if provider is EdgeTTSAudioProvider {
-            return try await provider.audioData(for: text, title: title, rate: rate)
-        }
+        // Bounded retry for a genuinely external failure, the same for every provider.
+        // Guards FB-297: Edge opens one websocket per segment, and a single TLS failure on
+        // it (NSURLErrorDomain -1200, minutes into a chapter) paused the whole reading.
+        // What a provider reports explicitly is not a `URLError` and is never retried:
+        // Edge's `EdgeTTSError` (a refused handshake arrives as `.serviceStatus`), invalid
+        // credentials, source scripts, undecodable payloads.
+        // Delete when the providers own their transport retries.
         var lastError: Error?
         for attempt in 0...maxDownloadRetries {
             do {
@@ -563,9 +744,20 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
                 // again. Invalid credentials, source scripts and undecodable payloads need
                 // correction, not repeated requests followed by an omitted paragraph.
                 guard let networkError = error as? URLError,
-                      [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(networkError.code),
+                      Self.transientTransportFailures.contains(networkError.code),
                       attempt < maxDownloadRetries else { break }
-                ttsLog("[TTS][HTTPEngine] provider retry index=\(index) attempt=\(attempt + 1)/\(maxDownloadRetries) error=\(error.localizedDescription)")
+                // At warning level so a diagnostic report shows how often the transport
+                // drops, also when the retry recovers and nothing pauses.
+                AppLogger.error(
+                    "[TTS] 段落取得失敗，重試同一段",
+                    context: [
+                        "index": index,
+                        "provider": provider.displayName,
+                        "attempt": "\(attempt + 1)/\(maxDownloadRetries)",
+                        "reason": String(describing: error)
+                    ],
+                    level: .warning
+                )
                 // Bounded backoff for the transport failures above, not a state-settling
                 // delay. Remove if the provider takes ownership of transport retries.
                 try await Task.sleep(nanoseconds: 700_000_000)
@@ -581,16 +773,16 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         requestID: UUID,
         priority: DownloadPriority
     ) {
-        guard token == playbackToken, activeTasks[index]?.id == requestID else {
+        guard token == playbackToken, let answered = claimAnswer(index: index, requestID: requestID) else {
             ttsLog("[TTS][HTTPEngine] provider result ignored stale token index=\(index)")
             return
         }
-        activeTasks[index] = nil
+        let ms = recordDuration(of: answered, index: index)
 
         let isPendingPlayback = pendingPlaybackIndex == index && currentIndex == index
         audioCache[index] = data
         failedPreloads.remove(index)
-        ttsLog("[TTS][HTTPEngine] provider result success index=\(index) bytes=\(data.count)")
+        ttsLog("[TTS][HTTPEngine] provider result success index=\(index) bytes=\(data.count) ms=\(ms)")
 
         if (priority == .current || isPendingPlayback),
            currentIndex == index,
@@ -602,6 +794,10 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
             if index == currentIndex + 1 { enqueueNextIfReady() }
             startPreloading(token: token)
         }
+    }
+
+    private func paragraphEdges(at index: Int) -> TTSParagraphEdges {
+        paragraphEdges.indices.contains(index) ? paragraphEdges[index] : []
     }
 
     /// Queues the segment after the one playing on the player, so it follows with no gap.
@@ -617,7 +813,7 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
               let player = audioPlayer, player.isPlaying,
               let data = audioCache[next] else { return }
         do {
-            if try player.enqueue(data: data, trimsSilence: trimsSilence) {
+            if try player.enqueue(data: data, trimsSilence: trimsSilence, paragraphEdges: paragraphEdges(at: next)) {
                 queuedPlayerIndex = next
                 ttsLog("[TTS][HTTPEngine] queued gapless index=\(next)")
             }
@@ -649,11 +845,20 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         requestID: UUID,
         priority: DownloadPriority
     ) {
-        guard token == playbackToken, activeTasks[index]?.id == requestID else {
+        guard token == playbackToken else {
             ttsLog("[TTS][HTTPEngine] provider failure ignored stale token index=\(index)")
             return
         }
-        activeTasks[index] = nil
+        switch claimFailure(index: index, requestID: requestID) {
+        case .stale:
+            ttsLog("[TTS][HTTPEngine] provider failure ignored stale token index=\(index)")
+            return
+        case .otherStillOut:
+            ttsLog("[TTS][HTTPEngine] provider request failed; the segment's other request decides index=\(index) error=\(error.localizedDescription)")
+            return
+        case .last:
+            break
+        }
         failedPreloads.insert(index)
 
         let isPendingPlayback = pendingPlaybackIndex == index && currentIndex == index
@@ -723,7 +928,7 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
 
             let player = audioPlayer ?? TTSChunkAudioPlayer()
             player.delegate = self
-            try player.load(data: data, trimsSilence: trimsSilence)
+            try player.load(data: data, trimsSilence: trimsSilence, paragraphEdges: paragraphEdges(at: index))
             player.rate = clientPlaybackRate
             audioPlayer = player
             loadedPlayerIndex = index
@@ -762,7 +967,7 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
 
             let player = audioPlayer ?? TTSChunkAudioPlayer()
             player.delegate = self
-            try player.load(data: data, trimsSilence: trimsSilence)
+            try player.load(data: data, trimsSilence: trimsSilence, paragraphEdges: paragraphEdges(at: index))
             player.rate = clientPlaybackRate
             player.currentTime = min(max(0, time), max(0, player.duration - 0.05))
             audioPlayer = player
@@ -892,6 +1097,10 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         playbackToken = UUID()
         activeTasks.values.forEach { $0.task.cancel() }
         activeTasks.removeAll()
+        hedgeTasks.values.forEach { $0.task.cancel() }
+        hedgeTasks.removeAll()
+        awaitedRequestWatch?.cancel()
+        awaitedRequestWatch = nil
         pendingPlaybackIndex = nil
     }
 
@@ -903,6 +1112,7 @@ final class HTTPTTSEngine: NSObject, TTSPlayable {
         audioCache.removeAll()
         segments.removeAll()
         speechChunks.removeAll()
+        paragraphEdges.removeAll()
         currentIndex = 0
         isPaused = false
         pendingPlaybackIndex = nil
@@ -970,5 +1180,28 @@ extension HTTPTTSEngine: TTSChunkAudioPlayerDelegate {
     func chunkAudioPlayerDidAdvanceToQueuedChunk(_ player: TTSChunkAudioPlayer) {
         guard player === audioPlayer else { return }
         handleAdvancedToQueuedChunk()
+    }
+}
+
+extension TTSParagraphEdges {
+    /// For each segment of one narration unit, the ends where a paragraph break in `text`
+    /// separates it from its neighbour. The unit's own first and last ends are not paragraph
+    /// boundaries: what follows a chapter is the host's wait. A segment cut inside a paragraph
+    /// (the length cap, a change of voice) touches its neighbour or is separated by spaces
+    /// only, and gets no edge there.
+    static func edges(of segments: [TTSSpeakableSegment], in text: String) -> [TTSParagraphEdges] {
+        var edges = [TTSParagraphEdges](repeating: [], count: segments.count)
+        let length = (text as NSString).length
+        for index in segments.indices.dropFirst() {
+            let gapStart = NSMaxRange(segments[index - 1].sourceRange)
+            let gapEnd = segments[index].sourceRange.location
+            // Ranges widened to keep a ruby base whole can touch or overlap: no gap, no break.
+            guard gapStart >= 0, gapStart < gapEnd, gapEnd <= length,
+                  let gap = Range(NSRange(location: gapStart, length: gapEnd - gapStart), in: text),
+                  text[gap].contains(where: \.isNewline) else { continue }
+            edges[index - 1].insert(.end)
+            edges[index].insert(.start)
+        }
+        return edges
     }
 }

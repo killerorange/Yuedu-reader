@@ -281,6 +281,43 @@ struct ReaderViewModelChapterStateTests {
         #expect(!viewModel.isChapterContentAvailable(at: 0))
     }
 
+    /// Feedback #251: the reader follows the book's declared type, as in legado — an
+    /// audio-only or image-only chapter in a text book leaves the book text.
+    @Test("a fetched chapter's content never changes the book's type")
+    func fetchedChapterKeepsBookType() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderKind-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = BookStore(metadataFileURL: directory.appendingPathComponent("books_meta.json"))
+        let book = store.addOnlineBook(
+            name: "Book", author: "Author", sourceId: UUID(), bookInfoURL: "https://example.com",
+            contentKind: .text,
+            chapters: [
+                OnlineChapterRef(index: 0, title: "Chapter 1", url: "https://example.com/1"),
+                OnlineChapterRef(index: 1, title: "Chapter 2", url: "https://example.com/2"),
+            ]
+        )
+        let fetcher = MockChapterFetcher()
+        let viewModel = makeViewModel(chapterFetcher: fetcher)
+        let contents = [
+            "https://cdn.example.com/audio/ch1.mp3",
+            #"<img src="https://cdn.example.com/1.jpg"><img src="https://cdn.example.com/2.jpg">"#,
+        ]
+        for (index, content) in contents.enumerated() {
+            await fetcher.enqueuePending(chapterIndex: index)
+            await viewModel.ensureChapterReady(book: book, chapterIndex: index, priority: .immediate, store: store)
+            await waitUntil { await fetcher.hasPendingRequest(for: index) }
+            await fetcher.resolvePending(
+                chapterIndex: index, with: .success(makePackage(bookId: book.id, chapterIndex: index, content: content)))
+            await waitForState(.ready, in: viewModel, chapterIndex: index)
+        }
+
+        #expect(store.readingBook(id: book.id)?.resolvedPipelineKind == .html)
+        store.flushPendingMetadataSave()
+        store.waitForQueuedWrites()
+    }
+
     @Test("source switch drops every chapter state")
     func resetAllChapterStatesClearsEverything() async throws {
         let fetcher = MockChapterFetcher()
@@ -414,6 +451,43 @@ struct ReaderViewModelChapterStateTests {
 
         await fetcher.resolvePending(chapterIndex: 0, with: .success(readyPackage))
         await waitForState(.ready, in: viewModel, chapterIndex: 0)
+    }
+
+    @Test("a chapter's outcome is waited for: at once when cached, once fetched, cancelled with its fetch")
+    func chapterOutcomeAwaitsTheFetch() async throws {
+        let fetcher = MockChapterFetcher()
+        let book = makeBook(chapterCount: 4)
+        await fetcher.setCached(chapterIndex: 0)
+        await fetcher.enqueuePending(chapterIndex: 1)
+        await fetcher.enqueuePending(chapterIndex: 2)
+        await fetcher.enqueuePending(chapterIndex: 3)
+        await fetcher.enqueuePending(chapterIndex: 3)
+        let viewModel = makeViewModel(chapterFetcher: fetcher)
+
+        #expect(await viewModel.chapterOutcome(book: book, chapterIndex: 0, store: nil) == .ready)
+        #expect(await viewModel.chapterOutcome(book: book, chapterIndex: 7, store: nil) == nil)
+
+        let fetched = Task { await viewModel.chapterOutcome(book: book, chapterIndex: 1, store: nil) == .ready }
+        await waitUntil { await fetcher.hasPendingRequest(for: 1) }
+        await fetcher.resolvePending(chapterIndex: 1, with: .success(makePackage(bookId: book.id, chapterIndex: 1, content: "ready")))
+        #expect(await fetched.value)
+
+        let cancelled = Task { await viewModel.chapterOutcome(book: book, chapterIndex: 2, store: nil) == .cancelled }
+        await waitUntil { await fetcher.hasPendingRequest(for: 2) }
+        await fetcher.resolvePending(chapterIndex: 2, with: .failure(URLError(.cancelled)))
+        #expect(await cancelled.value)
+
+        // A jump to the chapter meanwhile replaces its fetch: the outcome is the new one's.
+        let promoted = Task { await viewModel.chapterOutcome(book: book, chapterIndex: 3, store: nil) == .ready }
+        await waitUntil { await fetcher.hasPendingRequest(for: 3) }
+        await viewModel.ensureChapterReady(book: book, chapterIndex: 3, priority: .jump, store: nil)
+        await waitUntil {
+            let fetchCount = await fetcher.fetchCount(for: 3)
+            let cancelCount = await fetcher.cancelCount(for: 3)
+            return fetchCount == 2 && cancelCount == 1
+        }
+        await fetcher.resolvePending(chapterIndex: 3, with: .success(makePackage(bookId: book.id, chapterIndex: 3, content: "jump")))
+        #expect(await promoted.value)
     }
 
     @Test("repeated jump promotion stays deduped during cancellation")

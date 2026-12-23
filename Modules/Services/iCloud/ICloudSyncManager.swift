@@ -68,6 +68,9 @@ enum ICloudSyncError: LocalizedError {
     case missingAsset(String)
     /// A sync blob in neither the merge format nor a plain array.
     case unreadableSyncData(String)
+    /// CloudKit refused a save because the account's iCloud storage is full
+    /// (`ICloudUploadThrottle`).
+    case iCloudFull
 
     var errorDescription: String? {
         switch self {
@@ -92,6 +95,8 @@ enum ICloudSyncError: LocalizedError {
             return String(format: localized("iCloud 備份檔案不完整：%@"), name)
         case .unreadableSyncData(let name):
             return String(format: localized("iCloud 上的同步資料無法讀取：%@"), name)
+        case .iCloudFull:
+            return localized("iCloud 儲存空間已滿，同步已暫停")
         }
     }
 }
@@ -305,6 +310,7 @@ final class ICloudSyncManager: ObservableObject {
 
     private let container: CKContainer
     private let database: CKDatabase
+    nonisolated private let uploadThrottle = ICloudUploadThrottle.shared
 
     nonisolated private static var deviceId: String {
         if let id = UserDefaults.standard.string(forKey: deviceIdKey) { return id }
@@ -370,6 +376,9 @@ final class ICloudSyncManager: ObservableObject {
     /// is up for every caller at once.
     nonisolated func sync(reason: String = "manual") async throws {
         try await ensureAccountAvailable()
+        // Only the user can free iCloud space, and nothing in CloudKit says when they have:
+        // a sync they start tries again at once (`ICloudUploadThrottle`).
+        if Self.userStartedSyncReasons.contains(reason) { uploadThrottle.liftQuotaHold() }
         let passes = await onMain("sync.join") { self.joinOrStartSync(reason: reason) }
         guard let passes else { return }
         try await withTaskCancellationHandler {
@@ -387,6 +396,9 @@ final class ICloudSyncManager: ObservableObject {
     /// foreground pass, then a trip to the background whose sync returned at once and left
     /// that page unsent until the next launch.
     @MainActor private var reasonRequestedDuringSync: String?
+
+    /// The `sync(reason:)` reasons that come from the user's own tap in iCloud 同步.
+    nonisolated static let userStartedSyncReasons: Set<String> = ["manual", "toggle-on"]
 
     /// The passes a `sync(reason:)` call waits on. Until 2026-10-18 a call that found a sync
     /// running returned at once — so the background trip's background task (see
@@ -487,12 +499,9 @@ final class ICloudSyncManager: ObservableObject {
 
         AppLogger.sync("sync(\(reason)): start", level: .notice)
         do {
-            // 1. Book sources (singleton store).
-            let (localSources, sourceMutationRevision) = await MainActor.run {
-                SourcePerfTrace.span("sync.read.sources", thresholdMs: 5) {
-                    (BookSourceStore.shared.sources, BookSourceStore.shared.mutationRevision)
-                }
-            }
+            // 1. Book sources (singleton store). A launch sync runs before the library file is
+            // read; the snapshot waits for that read without holding the main thread.
+            let (localSources, sourceMutationRevision) = await BookSourceStore.shared.loadedSnapshot()
             var changedRemote = false
 
             let sourceMerge = try await mergeType(
@@ -811,7 +820,7 @@ final class ICloudSyncManager: ObservableObject {
                     shadowKey: Self.shadowBooks,
                     local: heldBooks,
                     oldHash: { Self.stableHash(BookSyncHashMigration.legacyHashedBook($0)) },
-                    newHash: { Self.stableHash($0.strippedForSync()) }
+                    newHash: { Self.syncHash($0) }
                 )
                 // What this device keeps for itself stays out of the upload as it stays out of
                 // the hash; `snapshotForSync` puts it back on whatever the merge applies.
@@ -821,7 +830,7 @@ final class ICloudSyncManager: ObservableObject {
                     shadowKey: Self.shadowBooks,
                     local: localBooks,
                     id: { $0.id.uuidString },
-                    hash: { Self.stableHash($0.strippedForSync()) },
+                    hash: { Self.syncHash($0) },
                     fallbackUpdatedAt: { $0.lastOpenedDate ?? $0.addedDate },
                     applyLocally: { merged in
                         // Refused while the shelf is not the one merged: a page turn or a
@@ -948,11 +957,15 @@ final class ICloudSyncManager: ObservableObject {
             shadowKey: Self.shadowRuleModulePreferences,
             local: localPreferences,
             id: { $0.id },
-            hash: { Self.stableHash($0) },
-            fallbackUpdatedAt: { _ in Date.distantPast },
+            hash: { Self.stableHash($0.settings) },
+            fallbackUpdatedAt: { $0.editedAt ?? .distantPast },
+            editedAt: { $0.editedAt },
             applyLocally: { merged in
-                await onMain("sync.apply.modulePreferences", "count=\(merged.count)") { library.applyPreferencesFromSync(merged) }
-                return true
+                await onMain("sync.apply.modulePreferences", "count=\(merged.count)") {
+                    guard library.preferenceSyncItems == localPreferences else { return false }
+                    library.applyPreferencesFromSync(merged)
+                    return true
+                }
             }
         )
 
@@ -1183,8 +1196,9 @@ final class ICloudSyncManager: ObservableObject {
             shadowKey: Self.shadowReadingPositions,
             local: saved.map(\.item),
             id: { $0.bookId },
-            hash: { Self.stableHash($0) },
+            hash: { Self.syncHash($0) },
             fallbackUpdatedAt: { savedAt[$0.bookId] ?? .distantPast },
+            kept: { JSONFileReadingPositionStore.held(after: $0, over: saved.map(\.item)) },
             firstMergeKeepsRemote: Self.unsyncedPositionYieldsToCloud,
             applyLocally: { merged in
                 let written = positionStore.applySyncItems(merged)
@@ -1208,6 +1222,7 @@ final class ICloudSyncManager: ObservableObject {
         id: @escaping (T) -> String,
         hash: @escaping (T) -> String,
         fallbackUpdatedAt: @escaping (T) -> Date,
+        editedAt: ((T) -> Date?)? = nil,
         kept: ([T]) -> [T] = { $0 },
         firstMergeKeepsRemote: ((_ local: T, _ remote: T) -> Bool)? = nil,
         leavesAlone: (([T]) -> Bool)? = nil,
@@ -1229,6 +1244,7 @@ final class ICloudSyncManager: ObservableObject {
             id: id,
             hash: hash,
             fallbackUpdatedAt: fallbackUpdatedAt,
+            editedAt: editedAt,
             kept: kept,
             firstMergeKeepsRemote: firstMergeKeepsRemote
         )
@@ -1364,6 +1380,8 @@ final class ICloudSyncManager: ObservableObject {
     /// Everything `mergeType` decides between the download and the upload, apart
     /// from the network so it can be tested.
     ///
+    /// - Parameter kept: what the local store holds once a merged list is applied. The shadow
+    ///   takes its hashes: an item the store keeps its own copy of is not one edited here.
     /// - Parameter firstMergeKeepsRemote: on this device's first merge of the blob (no shadow
     ///   at all: a fresh install, or the first sync), a local item the cloud also holds is
     ///   dropped in favour of the cloud's copy when this says so, whatever their clocks. Without
@@ -1377,11 +1395,12 @@ final class ICloudSyncManager: ObservableObject {
         id: (T) -> String,
         hash: (T) -> String,
         fallbackUpdatedAt: (T) -> Date,
+        editedAt: ((T) -> Date?)? = nil,
         kept: ([T]) -> [T] = { $0 },
         firstMergeKeepsRemote: ((_ local: T, _ remote: T) -> Bool)? = nil,
         now: Date = Date()
     ) -> (values: [T], shadow: [String: SyncShadowEntry], shouldApplyLocally: Bool) {
-        let localFingerprint = collectionFingerprint(allLocal, id: id, hash: hash)
+        let localFingerprint = allLocal.map { collectionFingerprint((id: id($0), hash: hash($0))) }
         var local = allLocal
         if let firstMergeKeepsRemote, loadedShadow.isEmpty {
             var held: [String: T] = [:]
@@ -1409,13 +1428,23 @@ final class ICloudSyncManager: ObservableObject {
         // the fresh local one.
         for value in local {
             let key = id(value)
-            guard let updated = updatedShadowEntry(
+            if let updated = updatedShadowEntry(
                 existing: shadow[key],
                 currentHash: hash(value),
                 fallbackUpdatedAt: fallbackUpdatedAt(value),
                 now: now
-            ) else { continue }
-            shadow[key] = updated
+            ) {
+                shadow[key] = updated
+                continue
+            }
+            // An item that keeps its own edit date (`editedAt`) and was changed and put back
+            // since the last sync: its hash is the synced one, so nothing above saw an edit,
+            // yet its owner touched it at that date. The date is its merge timestamp, so the
+            // item outlives a deletion another device made before it and yields to a value
+            // another device set after it.
+            if let edited = editedAt?(value), let entry = shadow[key], !entry.deleted, edited > entry.updatedAt {
+                shadow[key] = SyncShadowEntry(updatedAt: edited, hash: entry.hash, deleted: false)
+            }
         }
         let result = FirestoreSyncMerge.merge(
             local: local, remote: remote, shadow: shadow,
@@ -1425,8 +1454,13 @@ final class ICloudSyncManager: ObservableObject {
         // store drops a second copy of a URL (`BookSourceStore.dedupedByURL`), so a merge that
         // brings another device's copy of a source this device has looked like a change, and
         // its apply rewrote the whole library — tens of megabytes — to what it already held.
-        let shouldApplyLocally = localFingerprint != collectionFingerprint(kept(result.values), id: id, hash: hash)
-        return (result.values, result.shadow, shouldApplyLocally)
+        let held = kept(result.values).map { (id: id($0), hash: hash($0)) }
+        // With the merged copy's hash, a copy the store kept over it (a reading position's stamps
+        // an older build dropped) looked edited at the next sync, was stamped `now` and went up
+        // over the place read on another device since.
+        var agreed = result.shadow
+        for item in held where agreed[item.id]?.deleted == false { agreed[item.id]?.hash = item.hash }
+        return (result.values, agreed, localFingerprint != held.map(collectionFingerprint))
     }
 
     /// Reads a cloud blob into sync records. Understands the current envelope
@@ -1514,25 +1548,37 @@ final class ICloudSyncManager: ObservableObject {
 
     /// Uploads in-memory data as the CKAsset for a file record.
     nonisolated private func uploadData(_ data: Data, recordName: String) async throws {
-        // Before the file is written: an upload whose record cannot be fetched ends here,
-        // not after writing tens of megabytes it will never send.
+        // Before the record is fetched and the file written: held uploads (a full iCloud)
+        // end here, as does an upload whose record cannot be fetched — not after writing
+        // tens of megabytes they will never send.
+        try uploadThrottle.check()
         let record = try await recordToSave(fileRecordID(recordName), type: Self.fileRecordType)
+        record[Field.name] = recordName as NSString
+        record[Field.updatedAt] = Date() as NSDate
+        try await Self.writeAssetAndSend(data, recordName: recordName, throttle: uploadThrottle) { fileURL in
+            record[Field.asset] = CKAsset(fileURL: fileURL)
+            try await saveRecord(record)
+        }
+    }
+
+    /// Writes `data` to the temporary file a CKAsset is sent from, and sends it with `send`.
+    /// Apart from `uploadData` so a test can run it against a refusing CloudKit.
+    nonisolated static func writeAssetAndSend(
+        _ data: Data,
+        recordName: String,
+        throttle: ICloudUploadThrottle,
+        send: (URL) async throws -> Void
+    ) async throws {
+        try throttle.check()
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("yuedu-icloud-\(recordName)-\(UUID().uuidString)")
             .appendingPathExtension("json")
         try data.write(to: tempURL, options: .atomic)
-        DiskWriteTally.record(Self.uploadDiskWriteTallyName, reason: recordName, bytes: data.count)
+        DiskWriteTally.record(uploadDiskWriteTallyName, reason: recordName, bytes: data.count)
         defer { try? FileManager.default.removeItem(at: tempURL) }
-
-        record[Field.name] = recordName as NSString
-        record[Field.updatedAt] = Date() as NSDate
-        record[Field.asset] = CKAsset(fileURL: tempURL)
         do {
-            try await saveRecord(record)
+            try await send(tempURL)
         } catch {
-            // The file is written before the save is tried, so a save that keeps failing (a
-            // full iCloud, no network) rewrites it on every pass. Said where a MetricKit
-            // report's log tail shows it, beside the write's own line.
             let code = (error as? CKError).map { "CKError \($0.code.rawValue)" } ?? "\(error)"
             CrashContext.breadcrumb("⟐ iCloud upload \(recordName) failed after writing \(data.count) bytes: \(code)")
             throw error
@@ -1547,6 +1593,12 @@ final class ICloudSyncManager: ObservableObject {
     /// applied, re-rendering the reader and the shelf behind it mid-scroll
     /// (15/16.trace). Sets need a sorted encoding of their own
     /// (`BookOfflineDownloadTask.encode(to:)`); sorting keys cannot order them.
+    /// A book's merge hash (`ReadingBook.hashedForSync()`).
+    nonisolated static func syncHash(_ book: ReadingBook) -> String { stableHash(book.hashedForSync()) }
+
+    /// A reading position's merge hash (`ReadingPositionSyncItem.hashedForSync`).
+    nonisolated static func syncHash(_ item: ReadingPositionSyncItem) -> String { stableHash(item.hashedForSync) }
+
     nonisolated static func stableHash<T: Encodable>(_ value: T) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -1554,12 +1606,8 @@ final class ICloudSyncManager: ObservableObject {
         return stableHash(data)
     }
 
-    nonisolated private static func collectionFingerprint<T>(
-        _ values: [T],
-        id: (T) -> String,
-        hash: (T) -> String
-    ) -> [String] {
-        values.map { "\(id($0)):\(hash($0))" }
+    nonisolated private static func collectionFingerprint(_ item: (id: String, hash: String)) -> String {
+        "\(item.id):\(item.hash)"
     }
 
     /// Advances a single item's sync shadow from its current local state.
@@ -1646,6 +1694,7 @@ final class ICloudSyncManager: ObservableObject {
 
     nonisolated func backup() async throws {
         try await ensureAccountAvailable()
+        uploadThrottle.liftQuotaHold()
         await setSync(true, message: localized("iCloud 備份中…"))
         defer { Task { @MainActor in self.isSyncing = false } }
 
@@ -1885,6 +1934,7 @@ final class ICloudSyncManager: ObservableObject {
         guard FileManager.default.fileExists(atPath: file.localURL.path) else { return }
 
         // Before the copy is written, as in `uploadData`.
+        try uploadThrottle.check()
         let record = try await recordToSave(fileRecordID(file.recordName), type: Self.fileRecordType)
         let data = try Data(contentsOf: file.localURL)
         let tempURL = FileManager.default.temporaryDirectory
@@ -2333,13 +2383,17 @@ final class ICloudSyncManager: ObservableObject {
         }
     }
 
+    /// Every save the sync makes: through `uploadThrottle`, which refuses it while CloudKit
+    /// has said to hold uploads (a full iCloud, a retry time) and learns from its outcome.
     nonisolated private func saveRecord(_ record: CKRecord) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            database.save(record) { _, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
+        try await uploadThrottle.send {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                database.save(record) { _, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
                 }
             }
         }

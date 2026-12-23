@@ -69,25 +69,6 @@ struct BookDetailChapterJumpTests {
         }
     }
 
-    /// A comic from a source typed as text opens in the text reader at the chosen chapter and
-    /// flips to the image reader once that chapter comes back as images; it stays there.
-    @Test("a comic detected from its content keeps the chapter it was opened at")
-    func detectedComicKeepsOpenedChapter() async throws {
-        try await withStore { store, _ in
-            let book = store.addOnlineBook(name: "聚合漫畫", author: "", sourceId: UUID(),
-                                           bookInfoURL: "https://aggregate.test/1", contentKind: .text,
-                                           chapters: Self.chapters(12))
-            let pages = (1...4).map { "https://img.test/7/\($0).jpg" }.joined(separator: "\n")
-
-            #expect(store.upgradeToMangaIfDetected(bookId: book.id, content: pages, atChapter: 7))
-
-            let flipped = try #require(store.readingBook(id: book.id))
-            #expect(flipped.resolvedPipelineKind == .manga)
-            #expect(flipped.mangaChapterIndex == 7)
-            #expect(flipped.mangaPage == 0)
-        }
-    }
-
     // MARK: - Helpers
 
     private static func chapters(_ count: Int) -> [OnlineChapterRef] {

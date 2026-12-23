@@ -1,5 +1,6 @@
 import Testing
 import UIKit
+import YueduCoreText
 @testable import yuedu_app
 
 @Suite("Regex highlight rule editor")
@@ -31,6 +32,31 @@ struct RegexHighlightRuleEditorModelTests {
         #expect(saved[0].name == original.name)
         #expect(saved[0].pattern == original.pattern)
         #expect(saved[0].lightStyle.text.colorHex == 0x123456)
+    }
+
+    @Test("漸層文字 saves with the rule and survives sanitizing and storage")
+    func gradientTextSaves() throws {
+        var saved: [RegexHighlightRule] = []
+        let original = try #require(RegexHighlightRule.builtIns.first)
+        let model = RegexHighlightRuleEditorModel(rule: original) { saved.append($0) }
+        let gradient = RegexHighlightGradientDefaults.text(
+            for: .light, startingFrom: original.lightStyle.text.colorHex
+        )
+        model.lightStyle.text.gradient = gradient
+
+        #expect(model.save())
+        #expect(saved[0].lightStyle.text.gradient == gradient)
+        #expect(saved[0].darkStyle.text.gradient == nil)
+
+        // What the settings do with a saved rule: sanitize, store as JSON, read back.
+        var configuration = RegexHighlightConfiguration(
+            isEnabled: true, rules: RegexHighlightRule.builtIns, customRules: []
+        )
+        configuration.rules[0] = saved[0]
+        let stored = try JSONEncoder().encode(configuration.sanitized())
+        let loaded = try JSONDecoder().decode(RegexHighlightConfiguration.self, from: stored).sanitized()
+        #expect(loaded.rules[0].lightStyle.text.gradient == gradient)
+        #expect(loaded.rules[0].lightStyle.text.colorHex == original.lightStyle.text.colorHex)
     }
 
     @Test("each rule editor persists its own enabled state")
@@ -74,7 +100,7 @@ struct RegexHighlightRuleEditorModelTests {
     }
 
     @Test("live preview applies the current draft text and gradient style")
-    func livePreviewUsesDraftStyle() throws {
+    func livePreviewUsesDraftStyle() async throws {
         let model = RegexHighlightRuleEditorModel(
             rule: .custom(name: "Rule", pattern: "Sample"),
             testText: "Sample text"
@@ -89,11 +115,16 @@ struct RegexHighlightRuleEditorModelTests {
             ]
         )
 
-        let preview = try model.previewAttributedString(appearance: .light, baseTextColor: .label)
-        let color = try #require(preview.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor)
-        let font = try #require(preview.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        let preview = try await model.laidOutPreview(width: 320, textColor: .label)
+        let first = try #require(preview.displayList.items.lazy.compactMap { item -> DisplayTextItem? in
+            guard case .text(let text) = item, text.sourceRange.location == 0 else { return nil }
+            return text
+        }.first)
+        let attributed = first.attributedText
+        let color = try #require(attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor)
+        let font = try #require(attributed.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
         let decoration = try #require(
-            preview.attribute(RegexHighlightDecoration.attributeKey, at: 0, effectiveRange: nil)
+            attributed.attribute(RegexHighlightDecoration.attributeKey, at: 0, effectiveRange: nil)
                 as? RegexHighlightDecoration
         )
 

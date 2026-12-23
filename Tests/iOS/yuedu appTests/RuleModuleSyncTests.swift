@@ -200,6 +200,64 @@ struct RuleModuleSyncTests {
         #expect(library.preferenceSyncItems.map(\.id) == ["example.b"], "back as it came: a deletion the sync carries")
     }
 
+    @Test("hiding a module again survives relaunch and its earlier cloud deletion")
+    @MainActor func hiddenAfterCloudDeletion() throws {
+        let suite = "RuleModuleSync-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func library() -> RuleModuleLibrary {
+            RuleModuleLibrary(officialFiles: { [] }, availability: nil, preferences: defaults)
+        }
+        let local = library()
+        local.setShownInLibrary(false, id: "comments")
+        local.setShownInLibrary(true, id: "comments")
+        let deletion = Date(timeIntervalSince1970: 1000)
+        local.setShownInLibrary(false, id: "comments")
+        let items = library().preferenceSyncItems
+        let merged = ICloudSyncManager.resolveMerge(
+            local: items,
+            remote: [FirestoreSyncRecord(id: "comments", value: nil, updatedAt: deletion, deleted: true)],
+            shadow: ["comments": SyncShadowEntry(updatedAt: deletion, hash: "", deleted: true)],
+            id: { $0.id }, hash: { ICloudSyncManager.stableHash($0.settings) },
+            fallbackUpdatedAt: { $0.editedAt ?? .distantPast }, editedAt: { $0.editedAt })
+        #expect(merged.values.map(\.id) == ["comments"])
+        #expect(merged.values.first?.hiddenInLibrary == true)
+    }
+
+    /// One module's preference as both devices synced it at 1000, then touched on this device
+    /// at `localEdit` without changing a setting (停用 and back on), merged with `remote`.
+    private func mergeAfterPuttingBack(
+        localEdit: TimeInterval, remote: FirestoreSyncRecord<RuleModulePreferenceSyncItem>
+    ) -> [RuleModulePreferenceSyncItem] {
+        let hash: (RuleModulePreferenceSyncItem) -> String = { ICloudSyncManager.stableHash($0.settings) }
+        var local = RuleModulePreferenceSyncItem(id: "comments", disabled: false, hiddenInLibrary: true,
+                                                 globalValues: ["size": "small"], editedAt: Date(timeIntervalSince1970: 1000))
+        let synced = SyncShadowEntry(updatedAt: Date(timeIntervalSince1970: 1000), hash: hash(local), deleted: false)
+        local.editedAt = Date(timeIntervalSince1970: localEdit)
+        return ICloudSyncManager.resolveMerge(
+            local: [local], remote: [remote], shadow: ["comments": synced],
+            id: { $0.id }, hash: hash,
+            fallbackUpdatedAt: { $0.editedAt ?? .distantPast }, editedAt: { $0.editedAt }).values
+    }
+
+    @Test("a setting put back as it was yields to a value another device set after it")
+    func settingPutBackYieldsToANewerValue() {
+        let theirs = RuleModulePreferenceSyncItem(id: "comments", disabled: false, hiddenInLibrary: true,
+                                                  globalValues: ["size": "large"], editedAt: Date(timeIntervalSince1970: 2000))
+        let record = FirestoreSyncRecord(id: "comments", value: theirs, updatedAt: Date(timeIntervalSince1970: 2000), deleted: false)
+        #expect(mergeAfterPuttingBack(localEdit: 1500, remote: record).first?.globalValues == ["size": "large"])
+        #expect(mergeAfterPuttingBack(localEdit: 2500, remote: record).first?.globalValues == ["size": "small"],
+                "touched after theirs: this device's is the newest word on the module")
+    }
+
+    @Test("a setting put back after another device deleted it survives; put back before, it goes")
+    func settingPutBackAgainstADeletion() {
+        let deletion = FirestoreSyncRecord<RuleModulePreferenceSyncItem>(
+            id: "comments", value: nil, updatedAt: Date(timeIntervalSince1970: 2000), deleted: true)
+        #expect(mergeAfterPuttingBack(localEdit: 2500, remote: deletion).map(\.id) == ["comments"])
+        #expect(mergeAfterPuttingBack(localEdit: 1500, remote: deletion).isEmpty)
+    }
+
     @Test("subscribed repositories merge in place, and an unreadable list throws")
     func repositories() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("RuleModuleSync-\(UUID().uuidString)")

@@ -155,18 +155,8 @@ struct TTSSettingsView: View {
                 networkImportSheet
             }
         }
-        .sheet(item: $pendingSourceReview) { review in
-            TTSSourceImportReviewHost(
-                sources: review.sources,
-                existing: gs.importedTTSSources,
-                onFinish: { merged, count in
-                    gs.importedTTSSources = merged
-                    pendingSourceReview = nil
-                    sourceImportMessage = String(
-                        format: localized("已匯入 %d 個語音源"), count)
-                },
-                onCancel: { pendingSourceReview = nil }
-            )
+        .ttsSourceImportReview($pendingSourceReview) { count in
+            sourceImportMessage = String(format: localized("已匯入 %d 個語音源"), count)
         }
         .alert(
             localized("語音源設定"),
@@ -1044,7 +1034,7 @@ struct TTSSourceLoginView: View {
     }
 
     private func saveLoginInfo() {
-        LoginManager.shared.storeLoginInfo(sourceUrl: source.id, info: resolvedFormValues)
+        TTSLoginScript.storeForm(resolvedFormValues, sourceId: source.id)
         saved = true
     }
 
@@ -1076,7 +1066,7 @@ struct TTSSourceLoginView: View {
     private func handleButtonAction(_ field: LoginField) {
         guard let action = field.action else { return }
         let values = resolvedFormValues
-        LoginManager.shared.storeLoginInfo(sourceUrl: source.id, info: values)
+        TTSLoginScript.storeForm(values, sourceId: source.id)
         let script = loginScript()
         let sourceId = source.id
         Task {

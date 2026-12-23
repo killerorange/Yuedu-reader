@@ -130,6 +130,8 @@ struct PageViewControllerPagingAdapterDescriptor: Equatable {
     let transitionStyle: UIPageViewController.TransitionStyle
     let disablesBuiltInSwipe: Bool
     let usesCoverOverlay: Bool
+    /// 水波紋: our own pan, and a Metal view over the pages that draws the turn.
+    let usesRippleOverlay: Bool
     let usesInstantPan: Bool
     let isDoubleSided: Bool
     /// Whether a two-page spread under this style turns around the centre spine, as a
@@ -144,7 +146,14 @@ struct PageViewControllerPagingAdapterDescriptor: Equatable {
     /// A spread is showing and turns around the centre spine.
     let usesMidSpine: Bool
 
-    init(pageTurnStyle: PageTurnStyle, isDoublePageSpread: Bool = false, pairsOwnSpreads: Bool = false) {
+    /// - Parameter rendersSnapshots: whether the engine draws page pictures. 覆蓋 and
+    ///   水波紋 drag one over the page; without them a drag turns the page as 無 does.
+    init(
+        pageTurnStyle: PageTurnStyle,
+        isDoublePageSpread: Bool = false,
+        pairsOwnSpreads: Bool = false,
+        rendersSnapshots: Bool = true
+    ) {
         style = ReaderPagingStyle(pageTurnStyle: pageTurnStyle)
         spreadTurnsAroundMidSpine = pageTurnStyle == .curl && !pairsOwnSpreads
         usesMidSpine = spreadTurnsAroundMidSpine && isDoublePageSpread
@@ -156,28 +165,38 @@ struct PageViewControllerPagingAdapterDescriptor: Equatable {
             transitionStyle = .pageCurl
             disablesBuiltInSwipe = false
             usesCoverOverlay = false
+            usesRippleOverlay = false
             usesInstantPan = false
         case .slide:
             transitionStyle = .scroll
             disablesBuiltInSwipe = false
             usesCoverOverlay = false
+            usesRippleOverlay = false
             usesInstantPan = false
         case .cover:
             transitionStyle = .scroll
             disablesBuiltInSwipe = true
-            usesCoverOverlay = true
-            usesInstantPan = false
+            usesCoverOverlay = rendersSnapshots
+            usesRippleOverlay = false
+            usesInstantPan = !rendersSnapshots
+        case .ripple:
+            transitionStyle = .scroll
+            disablesBuiltInSwipe = true
+            usesCoverOverlay = false
+            usesRippleOverlay = rendersSnapshots
+            usesInstantPan = !rendersSnapshots
         case .none:
             transitionStyle = .scroll
             disablesBuiltInSwipe = true
             usesCoverOverlay = false
+            usesRippleOverlay = false
             usesInstantPan = true
         }
     }
 
     /// The strip between a spread's two pages. None around a mid spine: UIKit gives each
-    /// page exactly half the view, and a page laid out narrower than that would be drawn
-    /// stretched (`CoreTextPageView` scales its frame to its bounds). Each page's own
+    /// page exactly half the view, and a page laid out narrower than that would not match
+    /// the half it is given. Each page's own
     /// 左右邊距 frames the spine instead — on iPhone Duo, the fold (maintainer, 2026-10-27).
     var spreadGutter: CGFloat {
         spreadTurnsAroundMidSpine ? 0 : DSLayout.readerSpreadGutter

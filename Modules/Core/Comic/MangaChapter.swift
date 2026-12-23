@@ -96,39 +96,6 @@ enum MangaChapterParser {
             .compactMap { parseImageToken($0) }
     }
 
-    /// Heuristic that decides whether a fetched chapter is actually a manga page
-    /// list rather than prose. Used to auto-route books from aggregation sources
-    /// (which report `bookSourceType == 0` yet serve manga) to the image reader.
-    ///
-    /// Positive when the source explicitly flagged `imageStyle == "FULL"`, or the
-    /// content resolves to several images and carries essentially no body text.
-    static func looksLikeMangaContent(_ content: String, imageStyle: String? = nil) -> Bool {
-        if imageStyle?.uppercased() == "FULL" { return true }
-
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-
-        let urls = imageURLs(from: content)
-        guard urls.count >= 3 else { return false }
-
-        // A JSON array of image URLs is unambiguous.
-        if trimmed.hasPrefix("[") { return true }
-
-        // Otherwise require the chapter to be *predominantly* images: strip the
-        // image references and confirm little prose remains.
-        var residual = trimmed.replacingOccurrences(
-            of: #"(?is)<img\b[^>]*>"#, with: "", options: .regularExpression)
-        residual = residual
-            .components(separatedBy: .newlines)
-            .filter { !isImageURL($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            .joined(separator: "\n")
-        residual = residual.replacingOccurrences(
-            of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        residual = urls.reduce(residual) { $0.replacingOccurrences(of: $1, with: "") }
-        residual = residual.trimmingCharacters(in: .whitespacesAndNewlines)
-        return residual.count <= 16
-    }
-
     /// Pull pages out of `<img>` tags. The src is captured up to the tag's closing `>` so the
     /// Legado `url,{headers}` form (which embeds unescaped quotes) survives; `parseImageToken`
     /// then splits the URL from its options.

@@ -33,12 +33,34 @@ struct ReaderPresentationContractTests {
         #expect(!cover.usesInstantPan)
         #expect(cover.spineLocation(isRTL: true) == .max)
 
+        // 水波紋 turns pages with its own pan and draws them itself: the page view
+        // controller neither swipes nor animates.
+        let ripple = PageViewControllerPagingAdapterDescriptor(pageTurnStyle: .ripple)
+        #expect(ripple.style == .ripple)
+        #expect(ripple.transitionStyle == .scroll)
+        #expect(ripple.disablesBuiltInSwipe)
+        #expect(ripple.usesRippleOverlay)
+        #expect(!ripple.usesCoverOverlay)
+        #expect(!ripple.usesInstantPan)
+        #expect(!ripple.isDoubleSided)
+        #expect(!cover.usesRippleOverlay)
+
         let none = PageViewControllerPagingAdapterDescriptor(pageTurnStyle: .none)
         #expect(none.style == .none)
         #expect(none.transitionStyle == .scroll)
         #expect(none.disablesBuiltInSwipe)
         #expect(!none.usesCoverOverlay)
         #expect(none.usesInstantPan)
+
+        // An engine with no page pictures (a fixed-layout book): 覆蓋 and 水波紋 have
+        // nothing to drag, so a swipe turns the page as 無 does.
+        for style in [PageTurnStyle.cover, .ripple] {
+            let pictureless = PageViewControllerPagingAdapterDescriptor(pageTurnStyle: style, rendersSnapshots: false)
+            #expect(pictureless.disablesBuiltInSwipe)
+            #expect(!pictureless.usesCoverOverlay)
+            #expect(!pictureless.usesRippleOverlay)
+            #expect(pictureless.usesInstantPan)
+        }
     }
 
     @Test("a 仿真 spread turns around the centre spine; a fixed-layout one keeps the outer spine")
@@ -65,7 +87,7 @@ struct ReaderPresentationContractTests {
         #expect(!single.usesMidSpine)
         #expect(single.spreadGutter == 0)
 
-        for style in [PageTurnStyle.slide, .cover, .none] {
+        for style in [PageTurnStyle.slide, .cover, .ripple, .none] {
             let spread = PageViewControllerPagingAdapterDescriptor(pageTurnStyle: style, isDoublePageSpread: true)
             #expect(!spread.usesMidSpine)
             #expect(spread.spreadGutter == DSLayout.readerSpreadGutter)

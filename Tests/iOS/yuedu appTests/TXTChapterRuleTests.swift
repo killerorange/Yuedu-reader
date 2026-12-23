@@ -167,18 +167,38 @@ struct TXTChapterRuleTests {
     private final class Positions: ReadingPositionStore, @unchecked Sendable {
         let lock = NSLock()
         var value: CoreTextReadingPosition?
+        /// The index the saved position counts in, as the file store keeps it (FB-296).
+        var stamp: String?
         init(_ position: CoreTextReadingPosition?) { value = position }
-        func save(_ position: CoreTextReadingPosition, for bookId: String) async { lock.withLock { value = position } }
+        func save(_ position: CoreTextReadingPosition, for bookId: String) async {
+            lock.withLock {
+                value = position
+                stamp = TXTIndexIdentities.shared.stamp(for: bookId)
+            }
+        }
+        func txtIndexStamp(for bookId: String) -> String? { lock.withLock { stamp } }
+        func convertSavedPosition(for bookId: String, from original: CoreTextReadingPosition, txtIndex originalStamp: String?,
+                                  to position: CoreTextReadingPosition, txtIndex: String) throws -> Bool {
+            try lock.withLock {
+                if value == position, stamp == txtIndex { return true }
+                guard value == original, stamp == originalStamp else { return false }
+                value = position
+                stamp = txtIndex
+                return true
+            }
+        }
         func load(for bookId: String) async -> CoreTextReadingPosition? { loadSync(for: bookId) }
         func loadSync(for bookId: String) -> CoreTextReadingPosition? { lock.withLock { value } }
         func flush(for bookId: String) async {}
     }
 
+    /// A chapter's text as the legacy builder made it, the text saved places without an offset
+    /// space count in (`LegacyTXTText.unsizedString`, what the re-split reads them by).
     private func render(_ indexes: [TXTMappedChapterIndex], _ file: TXTMappedTextFile, at index: Int) async throws -> NSString {
-        try await TXTLazyAttributedStringBuilder(mappedTextFile: file, chapterIndexes: indexes)
-            .buildChapter(at: index, settings: EPUBTestFixtures.renderSettings(),
-                          themeTextColor: .label, themeBackgroundColor: .systemBackground)
-            .attributedString.string as NSString
+        let chapters = TXTBookChapters(mappedTextFile: file, chapterIndexes: indexes)
+        return try #require(try await LegacyTXTText.unsizedString(
+            index, of: chapters, parsesAozoraMarkup: true, settings: EPUBTestFixtures.renderSettings(),
+            rules: ReplaceRuleStore.rules(for: ""))) as NSString
     }
 
     @Test(arguments: [String.Encoding.utf8, .utf16LittleEndian])

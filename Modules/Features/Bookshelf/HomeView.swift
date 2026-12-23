@@ -20,6 +20,11 @@ private enum ShelfPage: Hashable {
     var isOnPager: Bool {
         if case .folder = self { false } else { true }
     }
+
+    /// The group whose pushed page this is; nil on the pager.
+    var folder: String? {
+        if case .folder(let group) = self { group } else { nil }
+    }
 }
 
 /// What a page lists. 全部 folds each group into one folder; every other page lists books.
@@ -35,18 +40,47 @@ private final class ShelfEntriesMemo {
     struct Key: Hashable {
         let sortOrder: String
         let page: ShelfPage
+        let category: BookshelfCategory
     }
     private var revision: UInt64?
     private var entries: [Key: [ShelfEntry]] = [:]
+    /// 繼續閱讀's books and the 書籍類型 the shelf has, by filter: both read every book.
+    private var continueReading: [BookshelfCategory: [ReadingBook]] = [:]
+    private var categories: [BookshelfCategory: [BookshelfCategory]] = [:]
+
+    private func begin(revision: UInt64) {
+        guard revision != self.revision else { return }
+        self.revision = revision
+        entries.removeAll(keepingCapacity: true)
+        continueReading.removeAll(keepingCapacity: true)
+        categories.removeAll(keepingCapacity: true)
+    }
 
     func entries(revision: UInt64, key: Key, compute: () -> [ShelfEntry]) -> [ShelfEntry] {
-        if revision != self.revision {
-            self.revision = revision
-            entries.removeAll(keepingCapacity: true)
-        }
+        begin(revision: revision)
         if let cached = entries[key] { return cached }
         let computed = compute()
         entries[key] = computed
+        return computed
+    }
+
+    func continueReading(
+        revision: UInt64, category: BookshelfCategory, compute: () -> [ReadingBook]
+    ) -> [ReadingBook] {
+        begin(revision: revision)
+        if let cached = continueReading[category] { return cached }
+        let computed = compute()
+        continueReading[category] = computed
+        return computed
+    }
+
+    func categories(
+        revision: UInt64, current: BookshelfCategory, compute: () -> [BookshelfCategory]
+    ) -> [BookshelfCategory] {
+        begin(revision: revision)
+        if let cached = categories[current] { return cached }
+        let computed = compute()
+        categories[current] = computed
         return computed
     }
 
@@ -63,6 +97,7 @@ private final class ShelfEntriesMemo {
     struct OrderKey: Hashable {
         let group: String?
         let sortOrder: String
+        let category: BookshelfCategory
     }
 
     func sorted(
@@ -246,7 +281,8 @@ struct HomeView: View {
     @State private var showLegacyImportChooser = false
     @State private var legacyImportSequence =
         DismissalSequencedPresentation<BookshelfImportPresentationRoute>()
-    @State private var editingBook: ReadingBook? = nil
+    /// 書籍資訊 from a book's •••.
+    @State private var editingTarget: BookshelfEditingTarget? = nil
     @State private var bookToDelete: ReadingBook? = nil
     /// 作品詳情 from a book's •••, the shelf's one item destination (iOS 17 guardrail 12,
     /// `Technotes/iOS17SearchWatchdogPostmortem.md`).
@@ -257,8 +293,12 @@ struct HomeView: View {
     /// The group whose folder was opened from 全部, its page pushed over the shelf.
     @State private var openedFolder: String?
     @State private var selectedBookIds: Set<UUID> = []
+    /// What 分享 can hand on, found off the main thread while 選取 is on.
+    @State private var shareableFiles = ShelfShareableFiles()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showBulkDeleteAlert = false
-    @State private var showAddToGroupSheet = false
+    /// 加入分組: the 選取 selection from the bottom bar, or one book from its •••.
+    @State private var groupingTarget: BookshelfGroupingTarget?
     /// 重命名分組 from a folder's •••: the group, and the name being typed for it. The alert's
     /// button reads them when it is tapped; closing the alert leaves them be.
     @State private var showsRenameGroupAlert = false
@@ -270,6 +310,10 @@ struct HomeView: View {
     @ObservedObject private var subscription = SubscriptionStore.shared
     @AppStorage("bookLayoutIsGrid") private var isGridMode = false
     @AppStorage(BookSortOrder.storageKey) private var sortOrder = BookSortOrder.manual.rawValue
+    /// 書籍類型 (feedback #190, #93): the kind of book every page lists; 全部類型 lists all.
+    @AppStorage(BookshelfCategory.storageKey) private var categoryRawValue = BookshelfCategory.all.rawValue
+    /// 繼續閱讀 atop 全部 (feedback #190, #93), on unless turned off in the ••• menu.
+    @AppStorage("bookshelfShowsContinueReading") private var showsContinueReading = true
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Namespace private var bookTransition
     @State private var entriesMemo = ShelfEntriesMemo()
@@ -528,8 +572,59 @@ struct HomeView: View {
     private func entries(onPage page: ShelfPage) -> [ShelfEntry] {
         entriesMemo.entries(
             revision: store.mutationRevision,
-            key: ShelfEntriesMemo.Key(sortOrder: sortOrder, page: page)
+            key: ShelfEntriesMemo.Key(sortOrder: sortOrder, page: page, category: category)
         ) { computeEntries(onPage: page) }
+    }
+
+    private var category: BookshelfCategory {
+        BookshelfCategory(rawValue: categoryRawValue) ?? .all
+    }
+
+    private var categoryBinding: Binding<BookshelfCategory> {
+        Binding(
+            get: { category },
+            set: { newValue in
+                withAnimation(reduceMotion ? nil : DSAnimation.standard) { categoryRawValue = newValue.rawValue }
+            }
+        )
+    }
+
+    /// The 書籍類型 the ••• menu offers: those the shelf has, and the one in use.
+    private var offeredCategories: [BookshelfCategory] {
+        let current = category
+        return entriesMemo.categories(revision: store.mutationRevision, current: current) {
+            BookshelfCategory.offered(for: store.books, current: current)
+        }
+    }
+
+    /// 繼續閱讀's books of the 書籍類型 in use; empty while it is turned off.
+    private var continueReadingBooks: [ReadingBook] {
+        guard showsContinueReading else { return [] }
+        let current = category
+        return entriesMemo.continueReading(revision: store.mutationRevision, category: current) {
+            BookshelfContinueReadingStrip.books(from: store.books.filter(current.includes))
+        }
+    }
+
+    /// 繼續閱讀 shows atop 全部 alone, and not while selecting: its covers cannot be selected.
+    private func showsContinueStrip(on page: ShelfPage) -> Bool {
+        page == .all && editMode != .active && !continueReadingBooks.isEmpty
+    }
+
+    private static let continueReadingRowID = "bookshelf-continue-reading"
+
+    private func continueReadingStrip(page: ShelfPage, horizontalInset: CGFloat) -> some View {
+        BookshelfContinueReadingStrip(
+            books: continueReadingBooks,
+            onOpen: { book in openBook(book, from: page, tapped: nil) },
+            onRemove: { book in
+                withAnimation(reduceMotion ? nil : DSAnimation.standard) {
+                    store.removeFromContinueReading(bookId: book.id)
+                }
+            },
+            onShowWork: { book in showWorkDetail(for: book) },
+            horizontalInset: horizontalInset
+        )
     }
 
     private func computeEntries(onPage page: ShelfPage) -> [ShelfEntry] {
@@ -564,7 +659,10 @@ struct HomeView: View {
 
     /// A group's books, or with `nil` every book, in the shelf's order.
     private func sortedBooks(inGroup group: String?) -> [ReadingBook] {
-        let base = group.map { group in store.books.filter { $0.group == group } } ?? store.books
+        let shelfCategory = self.category
+        let base = group == nil && shelfCategory == .all
+            ? store.books
+            : store.books.filter { book in (group == nil || book.group == group) && shelfCategory.includes(book) }
         let order = BookSortOrder(rawValue: sortOrder) ?? .manual
         guard order != .manual else { return BookSortOrder.pinnedFirst(base) }
         var hasher = Hasher()
@@ -579,7 +677,8 @@ struct HomeView: View {
             }
         }
         return entriesMemo.sorted(
-            base, key: ShelfEntriesMemo.OrderKey(group: group, sortOrder: sortOrder), signature: hasher.finalize()
+            base, key: ShelfEntriesMemo.OrderKey(group: group, sortOrder: sortOrder, category: shelfCategory),
+            signature: hasher.finalize()
         ) { books in
             order.sorted(books)
         }
@@ -589,12 +688,26 @@ struct HomeView: View {
         !sortedFilteredBooks.isEmpty && selectedBookIds.count == sortedFilteredBooks.count
     }
 
-    /// Local file URLs of the currently selected books, for the share sheet. Online books (no local file)
-    /// are skipped.
-    private var selectedShareableURLs: [URL] {
-        selectedBookIds
-            .compactMap { id in store.books.first(where: { $0.id == id }) }
-            .compactMap { store.shareableFileURL(for: $0) }
+    private var shareableFilesRequest: ShelfShareableFiles.Request {
+        ShelfShareableFiles.Request(
+            isSelecting: editMode == .active,
+            revision: store.mutationRevision,
+            isSceneActive: scenePhase == .active
+        )
+    }
+
+    /// Finds the shelf's files again for `shareableFilesRequest`. Until the answer is in, the
+    /// last one stands, so 分享 does not blink when a store change asks again.
+    private func refreshShareableFiles() async {
+        guard editMode == .active else {
+            if shareableFiles != ShelfShareableFiles() { shareableFiles = ShelfShareableFiles() }
+            return
+        }
+        guard scenePhase == .active else { return }
+        let store = store
+        guard let found = await ShelfShareableFiles.lookUp(store.books, locate: { store.shareableFileURL(for: $0) }),
+              !Task.isCancelled else { return }
+        if found != shareableFiles { shareableFiles = found }
     }
 
     var body: some View {
@@ -637,11 +750,21 @@ struct HomeView: View {
                     editMode = .inactive
                     selectedBookIds = []
                 }
+                // So does a 加入分組 or 書籍資訊 the page pushed (iOS 17), when the page goes first.
+                // As a sheet (iOS 18+) it hangs off the shelf and stays, with what was typed in it.
+                if folder == nil, MenuModalPresentationPolicy.requiresDismissalSequencedChooser,
+                   case .book(_, folder: .some) = groupingTarget {
+                    groupingTarget = nil
+                }
+                if folder == nil, BookInfoEditPresentationPolicy.prefersNavigationDestination,
+                   editingTarget?.folder != nil {
+                    editingTarget = nil
+                }
             }
-            .sheet(isPresented: $showAddToGroupSheet) {
+            .sheet(item: sheetGroupingTarget) { target in
                 AdaptiveSheetContainer(maxWidth: DSLayout.readableNarrowWidth) {
                     BookshelfAddToGroupSheet(groups: store.groupBookCounts) { group in
-                        addSelection(toGroup: group)
+                        addToGroup(group, target: target)
                     }
                 }
             }
@@ -709,22 +832,18 @@ struct HomeView: View {
             // than presented (`BookInfoEditPresentationPolicy`); iOS 18 keeps the
             // sheet. Two bindings, one screen — the same shape ProfileView uses
             // for book-source management.
-            .navigationDestination(item: pushedEditingBookId) { bookId in
-                if let book = store.books.first(where: { $0.id == bookId }) {
-                    EditBookSheet(book: book, presentation: .push) { newTitle, newAuthor, newGroup, newIntro in
-                        store.updateBook(bookId: book.id, title: newTitle, author: newAuthor)
-                        store.setGroup(newGroup, for: book.id)
-                        store.setCustomIntro(newIntro, for: book.id)
-                    }
-                    .environmentObject(store)
-                }
+            .navigationDestination(item: pushedEditingBookId(folder: nil)) { bookId in
+                editingPage(for: bookId)
+            }
+            // 加入分組 from a book's ••• is pushed on iOS 17, where a sheet asked for from a
+            // menu can be dropped (`MenuModalPresentationPolicy`); iOS 18 keeps the sheet.
+            .navigationDestination(item: pushedGroupingBookId(folder: nil)) { bookId in
+                groupingPage(for: bookId)
             }
             .sheet(item: sheetEditingBook) { book in
                 AdaptiveSheetContainer(maxWidth: DSLayout.readableCompactWidth) {
                     EditBookSheet(book: book) { newTitle, newAuthor, newGroup, newIntro in
-                        store.updateBook(bookId: book.id, title: newTitle, author: newAuthor)
-                        store.setGroup(newGroup, for: book.id)
-                        store.setCustomIntro(newIntro, for: book.id)
+                        saveBookInfo(of: book.id, title: newTitle, author: newAuthor, group: newGroup, intro: newIntro)
                     }
                     .environmentObject(store)
                 }
@@ -757,14 +876,10 @@ struct HomeView: View {
             }
             .alert(localized("確認刪除"), isPresented: $showBulkDeleteAlert) {
                 Button(localized("刪除"), role: .destructive) {
-                    let ids = selectedBookIds
+                    let books = store.books.filter { selectedBookIds.contains($0.id) }
                     withAnimation(reduceMotion ? nil : DSAnimation.standard) {
-                        ids.forEach { id in
-                            if let book = store.readingBook(id: id) {
-                                SourceCallBackService.notify(.delBookShelf, book: book)
-                            }
-                            store.delete(bookId: id)
-                        }
+                        books.forEach { SourceCallBackService.notify(.delBookShelf, book: $0) }
+                        store.delete(bookIds: books.map(\.id))
                         selectedBookIds = []
                     }
                 }
@@ -786,6 +901,8 @@ struct HomeView: View {
                     #endif
             }
         }
+        // On the stack, not the shelf in it: a group's page pushed over the shelf has 選取 too.
+        .task(id: shareableFilesRequest) { await refreshShareableFiles() }
         // The iPad shell and videos retain their original modal presentation, and so does an
         // audiobook tapped while something covers the tabs (`NowPlayingHub.openIfAudiobook`).
         .fullScreenCover(
@@ -870,6 +987,33 @@ struct HomeView: View {
         }
     }
 
+    /// The 書籍類型 in use, first in the group bar while it filters: a menu to change it or
+    /// turn it off, as the ••• menu's 書籍類型 does.
+    private var categoryFilterChip: some View {
+        Menu {
+            categoryPicker
+        } label: {
+            DSCapsuleLabel(
+                title: category.title,
+                systemImage: "line.3.horizontal.decrease",
+                trailingSystemImage: "chevron.down",
+                isSelected: true
+            )
+        }
+        .accessibilityLabel(localized("書籍類型"))
+        .accessibilityValue(category.title)
+        .accessibilityIdentifier("home_category_chip")
+    }
+
+    private var categoryPicker: some View {
+        Picker(localized("書籍類型"), selection: categoryBinding) {
+            ForEach(offeredCategories) { option in
+                Label(option.title, systemImage: option.systemImage).tag(option)
+            }
+        }
+        .pickerStyle(.inline)
+    }
+
     private var bookshelfOptionsMenu: some View {
         Menu {
             Button {
@@ -898,6 +1042,20 @@ struct HomeView: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+
+            Divider()
+
+            Menu {
+                categoryPicker
+            } label: {
+                // Two `Text`s: the second is the menu row's subtitle.
+                Text(localized("書籍類型"))
+                Text(category.title)
+                Image(systemName: "line.3.horizontal.decrease.circle")
+            }
+            Toggle(isOn: $showsContinueReading) {
+                Label(localized("顯示繼續閱讀"), systemImage: "clock.arrow.circlepath")
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(DSFont.toolbarIcon)
@@ -956,7 +1114,7 @@ struct HomeView: View {
                 Spacer()
 
                 Button {
-                    if !selectedBookIds.isEmpty { showAddToGroupSheet = true }
+                    if !selectedBookIds.isEmpty { groupingTarget = .selection }
                 } label: {
                     ToolbarTitleAndIconLabel(
                         title: localized("加入分組"),
@@ -970,10 +1128,11 @@ struct HomeView: View {
 
                 Spacer()
 
-                ShareLink(items: selectedShareableURLs) {
+                let files = shareableFiles.urls(for: selectedBookIds)
+                ShareLink(items: files) {
                     Image(systemName: "square.and.arrow.up")
                 }
-                .disabled(selectedShareableURLs.isEmpty)
+                .disabled(files.isEmpty)
                 .accessibilityLabel(localized("分享"))
             }
         } else {
@@ -1003,12 +1162,58 @@ struct HomeView: View {
         showsRenameGroupAlert = true
     }
 
+    /// Moves what 加入分組 was opened for into `group`. A name left empty moves nothing.
+    private func addToGroup(_ group: String, target: BookshelfGroupingTarget) {
+        switch target {
+        case .selection:
+            addSelection(toGroup: group)
+        case .book(let bookId, _):
+            guard !group.isEmpty else { return }
+            store.setGroup(group, for: bookId)
+        }
+    }
+
     /// Moves the selection into `group` and ends 選取. A name left empty moves nothing.
     private func addSelection(toGroup group: String) {
         guard !group.isEmpty, !selectedBookIds.isEmpty else { return }
         store.setGroups(Dictionary(uniqueKeysWithValues: selectedBookIds.map { ($0, group) }))
         selectedBookIds = []
         withAnimation(reduceMotion ? nil : DSAnimation.standard) { editMode = .inactive }
+    }
+
+    /// 加入分組 for one book, pushed (iOS 17) by the page its ••• is on: 全部's pager
+    /// (`folder` nil) or a group's page. Nil otherwise, and for the selection, whose
+    /// bottom-bar button is no menu.
+    private func pushedGroupingBookId(folder: String?) -> Binding<UUID?> {
+        Binding(
+            get: {
+                guard MenuModalPresentationPolicy.requiresDismissalSequencedChooser,
+                      case .book(let bookId, folder) = groupingTarget else { return nil }
+                return bookId
+            },
+            set: { if $0 == nil { groupingTarget = nil } }
+        )
+    }
+
+    /// 加入分組 as a sheet: the selection always, one book on iOS 18+.
+    private var sheetGroupingTarget: Binding<BookshelfGroupingTarget?> {
+        Binding(
+            get: {
+                if MenuModalPresentationPolicy.requiresDismissalSequencedChooser,
+                   case .book = groupingTarget { return nil }
+                return groupingTarget
+            },
+            set: { if $0 == nil { groupingTarget = nil } }
+        )
+    }
+
+    /// 加入分組 for one book as a pushed page (iOS 17). Choosing a group closes it by clearing
+    /// the destination's item, which pops just this page (see `BookshelfAddToGroupSheet`).
+    private func groupingPage(for bookId: UUID) -> some View {
+        BookshelfAddToGroupSheet(groups: store.groupBookCounts, presentation: .push) { group in
+            store.setGroup(group, for: bookId)
+            groupingTarget = nil
+        }
     }
 
     // MARK: - Group Pages
@@ -1030,7 +1235,9 @@ struct HomeView: View {
     /// empty band over the pages, so they stay.
     @ViewBuilder
     private func groupedShelf(pages: [String]) -> some View {
-        let showsGroupBar = pages.count > 1
+        // A 書籍類型 filter in use shows its chip there even with no group, so the shelf says
+        // why books are missing.
+        let showsGroupBar = pages.count > 1 || category != .all
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             shelfPager(pages: pages)
@@ -1099,10 +1306,28 @@ struct HomeView: View {
     @ViewBuilder
     private func shelfContent(_ page: ShelfPage, isInView: Bool) -> some View {
         let listed = entries(onPage: page)
-        if isGridMode {
+        if listed.isEmpty, category != .all {
+            categoryEmptyState(page: page, isInView: isInView)
+        } else if isGridMode {
             bookGrid(entries: listed, page: page, isInView: isInView)
         } else {
             bookList(entries: listed, page: page, isInView: isInView)
+        }
+    }
+
+    /// A page with no book of the 書籍類型 in use: says so, and turns the filter off.
+    private func categoryEmptyState(page: ShelfPage, isInView: Bool) -> some View {
+        ContentUnavailableView {
+            Label(category.title, systemImage: category.systemImage)
+        } description: {
+            Text(localized("這裡沒有這個類型的書"))
+        } actions: {
+            Button(localized("顯示全部類型")) { categoryBinding.wrappedValue = .all }
+                .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if isInView, page.isOnPager { Color.clear.rootTabTitleScrollAnchor() }
         }
     }
 
@@ -1119,6 +1344,14 @@ struct HomeView: View {
         .toolbarTitleDisplayMode(.inline)
         .toolbar { shelfToolbar(addsBooks: false) }
         .hidesRootTabBar(editMode == .active, hasBottomBar: true)
+        // A book's 加入分組 and 書籍資訊 on iOS 17, pushed from this page: declared on the
+        // shelf instead, closing them popped this page too, back to 全部.
+        .navigationDestination(item: pushedGroupingBookId(folder: group)) { bookId in
+            groupingPage(for: bookId)
+        }
+        .navigationDestination(item: pushedEditingBookId(folder: group)) { bookId in
+            editingPage(for: bookId)
+        }
     }
 
     // MARK: - Group Filter Bar
@@ -1126,6 +1359,9 @@ struct HomeView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: DSSpacing.sm) {
+                    if category != .all {
+                        categoryFilterChip
+                    }
                     ForEach(pages, id: \.self) { page in
                         DSChip(
                             title: page.isEmpty ? localized("全部") : page,
@@ -1155,7 +1391,10 @@ struct HomeView: View {
         ScrollViewReader { proxy in
             bookListContent(entries: entries, page: page, isInView: isInView)
                 .onChange(of: shelfScrollToTopRequest) {
-                    if shelfScrollToTopPage == page, let first = entries.first {
+                    guard shelfScrollToTopPage == page else { return }
+                    if showsContinueStrip(on: page) {
+                        proxy.scrollTo(Self.continueReadingRowID, anchor: .top)
+                    } else if let first = entries.first {
                         proxy.scrollTo(first.id, anchor: .top)
                     }
                 }
@@ -1169,9 +1408,22 @@ struct HomeView: View {
         )
         // A group's page pushed over the shelf leaves 書架's title alone.
         let measuresTitleFade = isInView && page.isOnPager
+        let showsContinue = showsContinueStrip(on: page)
         // Native multi-select: binding the selection Set drives the system selection circles in
         // edit mode. A book row is tagged with its id; a folder has no id to select.
         return List(selection: $selectedBookIds) {
+            if showsContinue {
+                continueReadingStrip(page: page, horizontalInset: hInset)
+                    .id(Self.continueReadingRowID)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .moveDisabled(true)
+                    .background {
+                        // Atop the page, it measures the scroll for the title's fade.
+                        if measuresTitleFade { Color.clear.rootTabTitleScrollAnchor() }
+                    }
+            }
             ForEach(entries) { entry in
                 Group {
                     switch entry {
@@ -1186,10 +1438,11 @@ struct HomeView: View {
                             onCoverFrameChange: { frame in
                                 readerGeometryStore.update(frame, for: book.id, onPage: page)
                             },
-                            onEdit: { editingBook = book },
+                            onEdit: { editingTarget = BookshelfEditingTarget(book: book, folder: page.folder) },
                             onDelete: { bookToDelete = book },
                             onShowWork: { showWorkDetail(for: book) },
                             onTogglePin: { togglePin(book) },
+                            onAddToGroup: { groupingTarget = .book(book.id, folder: page.folder) },
                             swipeIsOffered: offersSwipe
                         )
                         .equatable()
@@ -1233,7 +1486,7 @@ struct HomeView: View {
                 .listRowBackground(Color.clear)
                 .background {
                     // The first row of the page in view measures its scroll for the title's fade.
-                    if measuresTitleFade, entry.id == entries.first?.id {
+                    if measuresTitleFade, !showsContinue, entry.id == entries.first?.id {
                         Color.clear.rootTabTitleScrollAnchor()
                     }
                 }
@@ -1315,51 +1568,57 @@ struct HomeView: View {
         isSelecting: Bool
     ) -> some View {
         ScrollView {
-            LazyVGrid(
-                columns: gridColumns,
-                spacing: DSSpacing.lg
-            ) {
-                ForEach(entries) { entry in
-                    switch entry {
-                    case .book(let book):
-                        BookGridCell(
-                            book: book,
-                            isCompactLayout: isCompactFiveColumnGrid,
-                            coverDisplaySize: coverDisplaySize,
-                            isEditing: isSelecting,
-                            isSelected: selectedBookIds.contains(book.id),
-                            selectedCoverScale: selectedCoverScale,
-                            transitionNamespace: bookTransition,
-                            onOpen: { tapped in
-                                openBook(book, from: page, tapped: tapped)
-                            },
-                            onToggleSelection: { toggleSelection(of: book.id) },
-                            onCoverFrameChange: { frame in
-                                readerGeometryStore.update(frame, for: book.id, onPage: page)
-                            },
-                            onEdit: { editingBook = book },
-                            onDelete: { bookToDelete = book },
-                            onShowWork: { showWorkDetail(for: book) },
-                            onTogglePin: { togglePin(book) }
-                        )
-                        .equatable()
-                    case .folder(let name, let books):
-                        BookshelfFolderGridCell(
-                            name: name,
-                            books: books,
-                            isCompactLayout: isCompactFiveColumnGrid,
-                            coverDisplaySize: coverDisplaySize,
-                            isSelecting: isSelecting,
-                            onOpen: { openedFolder = name },
-                            onRename: { beginRenaming(group: name) },
-                            onDissolve: { store.dissolveGroup(name) }
-                        )
-                        .equatable()
+            VStack(spacing: 0) {
+                if showsContinueStrip(on: page) {
+                    continueReadingStrip(page: page, horizontalInset: gridHorizontalInset)
+                }
+                LazyVGrid(
+                    columns: gridColumns,
+                    spacing: DSSpacing.lg
+                ) {
+                    ForEach(entries) { entry in
+                        switch entry {
+                        case .book(let book):
+                            BookGridCell(
+                                book: book,
+                                isCompactLayout: isCompactFiveColumnGrid,
+                                coverDisplaySize: coverDisplaySize,
+                                isEditing: isSelecting,
+                                isSelected: selectedBookIds.contains(book.id),
+                                selectedCoverScale: selectedCoverScale,
+                                transitionNamespace: bookTransition,
+                                onOpen: { tapped in
+                                    openBook(book, from: page, tapped: tapped)
+                                },
+                                onToggleSelection: { toggleSelection(of: book.id) },
+                                onCoverFrameChange: { frame in
+                                    readerGeometryStore.update(frame, for: book.id, onPage: page)
+                                },
+                                onEdit: { editingTarget = BookshelfEditingTarget(book: book, folder: page.folder) },
+                                onDelete: { bookToDelete = book },
+                                onShowWork: { showWorkDetail(for: book) },
+                                onTogglePin: { togglePin(book) },
+                                onAddToGroup: { groupingTarget = .book(book.id, folder: page.folder) }
+                            )
+                            .equatable()
+                        case .folder(let name, let books):
+                            BookshelfFolderGridCell(
+                                name: name,
+                                books: books,
+                                isCompactLayout: isCompactFiveColumnGrid,
+                                coverDisplaySize: coverDisplaySize,
+                                isSelecting: isSelecting,
+                                onOpen: { openedFolder = name },
+                                onRename: { beginRenaming(group: name) },
+                                onDissolve: { store.dissolveGroup(name) }
+                            )
+                            .equatable()
+                        }
                     }
                 }
+                .padding(.horizontal, gridHorizontalInset)
+                .padding(.vertical, DSSpacing.md)
             }
-            .padding(.horizontal, gridHorizontalInset)
-            .padding(.vertical, DSSpacing.md)
             .background {
                 // The page in view measures its scroll for the title's fade; a group's page
                 // pushed over the shelf leaves 書架's title alone.
@@ -1390,17 +1649,18 @@ struct HomeView: View {
         }
     }
 
-    /// 書籍資訊 as a pushed destination (iOS 17) — nil on iOS 18+. Carries the id
-    /// rather than the book because `navigationDestination(item:)` needs a
-    /// Hashable value, and the editor reads the live record from the store anyway.
-    private var pushedEditingBookId: Binding<UUID?> {
+    /// 書籍資訊 as a destination pushed (iOS 17) by the page the book's ••• is on: 全部's
+    /// pager (`folder` nil) or a group's page. Nil on iOS 18+. Carries the id rather
+    /// than the book because `navigationDestination(item:)` needs a Hashable value,
+    /// and the editor reads the live record from the store anyway.
+    private func pushedEditingBookId(folder: String?) -> Binding<UUID?> {
         Binding(
             get: {
-                BookInfoEditPresentationPolicy.prefersNavigationDestination
-                    ? editingBook?.id
-                    : nil
+                guard BookInfoEditPresentationPolicy.prefersNavigationDestination,
+                      let editingTarget, editingTarget.folder == folder else { return nil }
+                return editingTarget.book.id
             },
-            set: { if $0 == nil { editingBook = nil } }
+            set: { if $0 == nil { editingTarget = nil } }
         )
     }
 
@@ -1410,10 +1670,29 @@ struct HomeView: View {
             get: {
                 BookInfoEditPresentationPolicy.prefersNavigationDestination
                     ? nil
-                    : editingBook
+                    : editingTarget?.book
             },
-            set: { if $0 == nil { editingBook = nil } }
+            set: { if $0 == nil { editingTarget = nil } }
         )
+    }
+
+    /// 書籍資訊 as a pushed page (iOS 17). 完成 closes it by clearing the destination's
+    /// item, which pops just this page (see `EditBookSheet`).
+    @ViewBuilder
+    private func editingPage(for bookId: UUID) -> some View {
+        if let book = store.books.first(where: { $0.id == bookId }) {
+            EditBookSheet(book: book, presentation: .push) { newTitle, newAuthor, newGroup, newIntro in
+                saveBookInfo(of: book.id, title: newTitle, author: newAuthor, group: newGroup, intro: newIntro)
+                editingTarget = nil
+            }
+            .environmentObject(store)
+        }
+    }
+
+    private func saveBookInfo(of bookId: UUID, title: String, author: String, group: String, intro: String) {
+        store.updateBook(bookId: bookId, title: title, author: author)
+        store.setGroup(group, for: bookId)
+        store.setCustomIntro(intro, for: bookId)
     }
 
     /// 作品詳情 (unified library 5f): the copy as the shelf's own item, as Explore's cards
@@ -1510,7 +1789,9 @@ struct EditBookSheet: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button {
                 onSave(titleInput, authorInput, groupInput, introInput)
-                dismiss.wrappedValue.dismiss()
+                // Pushed, the presenter closes the page by clearing its item: on iOS 17.5
+                // `dismiss()` from a page a group's page pushed does nothing.
+                if presentation == .sheet { dismiss.wrappedValue.dismiss() }
             } label: {
                 Image(systemName: "checkmark")
             }
@@ -1929,6 +2210,8 @@ struct BookRow: View {
     var onShowWork: (() -> Void)? = nil
     /// 置頂 / 取消置頂 (feedback #17).
     var onTogglePin: (() -> Void)? = nil
+    /// 加入分組 for this one book.
+    var onAddToGroup: (() -> Void)? = nil
     /// The list gives the row its 左滑 (置頂, 刪除), and the system hands those to VoiceOver.
     /// When it does not (`BookshelfRowSwipe`), or the row is not in that list, the row offers
     /// them as its own actions.
@@ -1958,6 +2241,9 @@ struct BookRow: View {
                     // With the swipe, 置頂 and 刪除 reach VoiceOver as the swipe's own actions.
                     if !swipeIsOffered, let onTogglePin {
                         Button(BookshelfPinLabel.title(isPinned: book.isPinned)) { onTogglePin() }
+                    }
+                    if let onAddToGroup {
+                        Button(localized("加入分組")) { onAddToGroup() }
                     }
                     Button(localized("編輯書籍資訊")) { onEdit() }
                     if !swipeIsOffered {
@@ -1993,7 +2279,8 @@ struct BookRow: View {
                                 onEdit: onEdit,
                                 onDelete: onDelete,
                                 onShowWork: onShowWork,
-                                onTogglePin: onTogglePin
+                                onTogglePin: onTogglePin,
+                                onAddToGroup: onAddToGroup
                             )
                         }
                     }
@@ -2174,6 +2461,8 @@ struct BookGridCell: View {
     var onShowWork: (() -> Void)? = nil
     /// 置頂 / 取消置頂 (feedback #17): the grid has no swipe, so its ••• offers it.
     var onTogglePin: (() -> Void)? = nil
+    /// 加入分組 for this one book.
+    var onAddToGroup: (() -> Void)? = nil
     @State private var coverFrame = BookshelfCoverFrameBox()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2253,7 +2542,8 @@ struct BookGridCell: View {
                         onEdit: onEdit,
                         onDelete: onDelete,
                         onShowWork: onShowWork,
-                        onTogglePin: onTogglePin
+                        onTogglePin: onTogglePin,
+                        onAddToGroup: onAddToGroup
                     )
                     // 選取 takes the per-book menu away, as it does in the list. It keeps
                     // its room, so the shelf does not reflow on the way in and out.
@@ -2280,6 +2570,9 @@ struct BookGridCell: View {
                 // The grid has no swipe: 置頂 is the ••• menu's, and VoiceOver's here.
                 if let onTogglePin {
                     Button(BookshelfPinLabel.title(isPinned: book.isPinned)) { onTogglePin() }
+                }
+                if let onAddToGroup {
+                    Button(localized("加入分組")) { onAddToGroup() }
                 }
                 Button(localized("編輯書籍資訊")) { onEdit() }
                 Button(localized("刪除書籍"), role: .destructive) { onDelete() }
@@ -2473,6 +2766,8 @@ private struct BookshelfFolderGridCell: View {
     var onDissolve: () -> Void = {}
     @State private var confirmsDissolving = false
 
+    private var menuControlSize: CGFloat { isCompactLayout ? 28 : 32 }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DSLayout.bookshelfGridCoverTitleSpacing) {
             Button(action: onOpen) {
@@ -2484,6 +2779,9 @@ private struct BookshelfFolderGridCell: View {
             }
             .buttonStyle(.plain)
 
+            // The name and the count open the folder as the cover does, each on its own: on
+            // iOS 17 a tap gesture on the stack around them took the •••'s taps too, and opened
+            // the folder instead of its menu.
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(DSFont.bookshelfGridTitle(compact: isCompactLayout))
@@ -2491,17 +2789,22 @@ private struct BookshelfFolderGridCell: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(DSColor.textPrimary)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onOpen)
 
                 HStack(alignment: .center, spacing: 2) {
                     Text(BookshelfFolderLabel.count(books.count))
                         .font(DSFont.caption2)
                         .foregroundColor(DSColor.textSecondary)
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        // The line's height, the •••'s, so all of it beside the ••• opens the folder.
+                        .frame(maxWidth: .infinity, minHeight: menuControlSize, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: onOpen)
 
                     BookshelfFolderMenu(
                         iconSize: isCompactLayout ? 13 : 14,
-                        controlSize: isCompactLayout ? 28 : 32,
+                        controlSize: menuControlSize,
                         onRename: onRename,
                         onDissolve: { confirmsDissolving = true }
                     )
@@ -2512,9 +2815,6 @@ private struct BookshelfFolderGridCell: View {
                     .allowsHitTesting(!isSelecting)
                 }
             }
-            // The name and the count open the folder as the cover does; the ••• keeps its taps.
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onOpen)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(isSelecting ? DSLayout.bookshelfUnselectedCoverOpacity : 1)
@@ -2574,13 +2874,41 @@ private extension View {
     }
 }
 
+/// 書籍資訊 for one shelf book, and the group's page its ••• was on (nil on 全部's pager):
+/// on iOS 17 that page pushes the editor.
+private struct BookshelfEditingTarget {
+    let book: ReadingBook
+    let folder: String?
+}
+
 // MARK: - Add to Group Sheet
+
+/// What the shelf's 加入分組 moves: the 選取 selection, or one book from its •••, on 全部's
+/// pager (`folder` nil) or on a group's page.
+private enum BookshelfGroupingTarget: Hashable, Identifiable {
+    case selection
+    case book(UUID, folder: String?)
+
+    var id: Self { self }
+}
 
 /// 加入分組: 新建分組 first, which names a group in an alert and puts the books straight in,
 /// then each of the shelf's groups with how many books it holds, and 取消 on its own below.
-/// The bookshelf's selection and the audiobook player's ••• both move books with it.
+/// The bookshelf's selection, a shelf book's ••• and the audiobook player's ••• move books with it.
 struct BookshelfAddToGroupSheet: View {
+    /// A sheet; or pushed, from a shelf book's ••• on iOS 17, where a sheet asked for from a
+    /// menu can be dropped (`MenuModalPresentationPolicy`). Pushed, the navigation bar names
+    /// it and its back button is the way out, so the list has no header and no 取消; and the
+    /// presenter closes it in `onChoose` by clearing its destination's item. On iOS 17.5
+    /// `dismiss()` from the page did nothing when a group's page had pushed it, and popped
+    /// the group's page too when the shelf had.
+    enum Presentation {
+        case sheet
+        case push
+    }
+
     let groups: [(name: String, count: Int)]
+    var presentation: Presentation = .sheet
     let onChoose: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -2591,6 +2919,17 @@ struct BookshelfAddToGroupSheet: View {
     @State private var listHeight: CGFloat?
 
     var body: some View {
+        switch presentation {
+        case .sheet:
+            list.presentationDetents(detents)
+        case .push:
+            list
+                .navigationTitle(localized("加入分組"))
+                .toolbarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var list: some View {
         List {
             Section {
                 Button {
@@ -2626,31 +2965,35 @@ struct BookshelfAddToGroupSheet: View {
                     }
                 }
             } header: {
-                Text(localized("加入分組"))
-                    .font(DSFont.subheadline)
-                    .foregroundStyle(DSColor.textSecondary)
-                    .textCase(nil)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .interfaceSectionSurface()
-
-            Section {
-                Button {
-                    dismiss()
-                } label: {
-                    Text(localized("取消"))
-                        .font(DSFont.body.weight(.semibold))
+                if presentation == .sheet {
+                    Text(localized("加入分組"))
+                        .font(DSFont.subheadline)
                         .foregroundStyle(DSColor.textSecondary)
+                        .textCase(nil)
                         .frame(maxWidth: .infinity)
+                        .accessibilityAddTraits(.isHeader)
                 }
             }
             .interfaceSectionSurface()
+
+            if presentation == .sheet {
+                Section {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(localized("取消"))
+                            .font(DSFont.body.weight(.semibold))
+                            .foregroundStyle(DSColor.textSecondary)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .interfaceSectionSurface()
+            }
         }
         .listStyle(.insetGrouped)
+        .accessibilityIdentifier("home_add_to_group_list")
         .softScrollEdges()
         .themedAppSurface(for: .bookshelf)
-        .presentationDetents(detents)
         .alert(localized("新建分組"), isPresented: $showsNewGroupAlert) {
             TextField(localized("分組名稱"), text: $newGroupName)
             Button(localized("新建")) {
@@ -2665,12 +3008,12 @@ struct BookshelfAddToGroupSheet: View {
         if let listHeight { [.height(listHeight)] } else { [.medium] }
     }
 
-    /// Puts the books in `group` and closes the sheet. A new group left unnamed keeps the
-    /// sheet open, its books where they were.
+    /// Puts the books in `group` and closes the sheet; pushed, `onChoose` closes the page. A
+    /// new group left unnamed keeps it open, its books where they were.
     private func choose(_ group: String) {
         guard !group.isEmpty else { return }
         onChoose(group)
-        dismiss()
+        if presentation == .sheet { dismiss() }
     }
 }
 
@@ -2686,6 +3029,8 @@ private struct BookOverflowMenu: View {
     var onShowWork: (() -> Void)? = nil
     /// 置頂 / 取消置頂 (feedback #17).
     var onTogglePin: (() -> Void)? = nil
+    /// 加入分組, the selection's bottom-bar action for this one book.
+    var onAddToGroup: (() -> Void)? = nil
 
     var body: some View {
         Menu {
@@ -2700,6 +3045,11 @@ private struct BookOverflowMenu: View {
                         BookshelfPinLabel.title(isPinned: isPinned),
                         systemImage: BookshelfPinLabel.systemImage(isPinned: isPinned)
                     )
+                }
+            }
+            if let onAddToGroup {
+                Button { onAddToGroup() } label: {
+                    Label(localized("加入分組"), systemImage: "text.badge.plus")
                 }
             }
             Button { onEdit() } label: {
@@ -2730,17 +3080,6 @@ private struct BookOverflowMenu: View {
 enum BookshelfRowSwipe {
     static func isOffered(voiceOverEnabled: Bool, switchControlEnabled: Bool) -> Bool {
         !voiceOverEnabled && !switchControlEnabled
-    }
-}
-
-/// 置頂 or 取消置頂, as the book stands: the swipe, the ••• menu and VoiceOver say the same.
-enum BookshelfPinLabel {
-    static func title(isPinned: Bool) -> String {
-        localized(isPinned ? "書架：取消置頂" : "書架：置頂")
-    }
-
-    static func systemImage(isPinned: Bool) -> String {
-        isPinned ? "pin.slash" : "pin"
     }
 }
 
@@ -2879,6 +3218,12 @@ private func previewOnlineBook(hasUpdate: Bool) -> ReadingBook {
         }
 }
 
+#Preview("加入分組 – 推入（iOS 17）") {
+    NavigationStack {
+        BookshelfAddToGroupSheet(groups: [("未看", 18), ("在追", 18), ("同人", 3)], presentation: .push) { _ in }
+    }
+}
+
 #Preview("書籍資訊 – 封面區") {
     EditBookSheet(book: previewOnlineBook(hasUpdate: false)) { _, _, _, _ in }
         .environmentObject(BookStore())
@@ -2892,7 +3237,7 @@ private func previewOnlineBook(hasUpdate: Bool) -> ReadingBook {
 // re-ran every visible cell's body — and re-resolved all its text — on every store publish:
 // one book's reading position changing cost all of them (sampled with
 // `ShelfRenderScaleTests`, 300 books). The closures only route actions back to the shelf, so
-// equality is the book and the cell's value inputs, plus whether 詳情 is offered.
+// equality is the book and the cell's value inputs, plus which ••• items are offered.
 
 extension BookGridCell: @MainActor Equatable {
     static func == (lhs: BookGridCell, rhs: BookGridCell) -> Bool {
@@ -2905,6 +3250,7 @@ extension BookGridCell: @MainActor Equatable {
             && lhs.transitionNamespace == rhs.transitionNamespace
             && (lhs.onShowWork == nil) == (rhs.onShowWork == nil)
             && (lhs.onTogglePin == nil) == (rhs.onTogglePin == nil)
+            && (lhs.onAddToGroup == nil) == (rhs.onAddToGroup == nil)
             && (lhs.onCoverFrameChange == nil) == (rhs.onCoverFrameChange == nil)
     }
 }
@@ -2916,6 +3262,7 @@ extension BookRow: @MainActor Equatable {
             && lhs.transitionNamespace == rhs.transitionNamespace
             && (lhs.onShowWork == nil) == (rhs.onShowWork == nil)
             && (lhs.onTogglePin == nil) == (rhs.onTogglePin == nil)
+            && (lhs.onAddToGroup == nil) == (rhs.onAddToGroup == nil)
             && (lhs.onCoverFrameChange == nil) == (rhs.onCoverFrameChange == nil)
             && lhs.swipeIsOffered == rhs.swipeIsOffered
     }

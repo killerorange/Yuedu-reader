@@ -42,6 +42,9 @@ enum ReplaceRuleEngine {
         case .timedOut:
             logTimedOut(rule)
             return nil
+        case .scriptFailed(let message):
+            logScriptFailed(rule, message)
+            return nil
         case .edits(let edits):
             guard !edits.isEmpty else { return content }
             let output = NSMutableString(capacity: text.length)
@@ -77,6 +80,16 @@ enum ReplaceRuleEngine {
             "rule": rule.name,
             "id": rule.id,
             "timeoutMs": "\(Int(regexTimeout * 1000))",
+        ])
+    }
+
+    /// Legado's `ContentProcessor` logs a rule whose replace throws and keeps the chapter as
+    /// the rules before it left it; so does this, once per rule application.
+    private static func logScriptFailed(_ rule: ReplaceRule, _ message: String) {
+        AppLogger.error("Replace rule script failed", context: [
+            "rule": rule.name,
+            "id": rule.id,
+            "error": String(message.prefix(300)),
         ])
     }
 
@@ -166,6 +179,9 @@ enum ReplaceRuleEngine {
             case .timedOut:
                 logTimedOut(rule)
                 continue
+            case .scriptFailed(let message):
+                logScriptFailed(rule, message)
+                continue
             case .edits(let found):
                 guard !found.isEmpty else { continue }
                 for edit in found.reversed() {
@@ -201,11 +217,18 @@ enum ReplaceRuleEngine {
         case overBudget(scanned: Int)
         /// The regex search ran past `regexTimeout` and was stopped; the rule does nothing.
         case timedOut
+        /// The rule's `@js:` replacement threw (`ReplaceRuleScript`); the rule does nothing.
+        case scriptFailed(String)
     }
 
     /// What `rule` does to `range` of `text`: the single place matches turn into
     /// replacement text, for both entry points. Nil when the pattern does not compile.
     /// A regex search runs through `RegexMatching`, stopped at `regexTimeout`.
+    ///
+    /// A regex rule whose replacement starts with `@js:` runs it per match
+    /// (`ReplaceRuleScript`): the script's value, its backslashes escaped as Legado's
+    /// `quoteReplacementJs` does, is that match's template. The first script error ends the
+    /// rule with `.scriptFailed`, as one exception ends Legado's whole replace.
     ///
     /// The output is counted as it is produced, and enumeration stops at the first match
     /// that would take it past `limit` UTF-16 units. Output only grows from left to right,
@@ -221,40 +244,80 @@ enum ReplaceRuleEngine {
         var exceeded = false
         if rule.isRegex {
             guard let regex = regex(for: rule.pattern) else { return nil }
-            let parts = templateParts(rule.replacement, captureCount: regex.numberOfCaptureGroups)
-            let completed = RegexMatching.enumerateMatches(
-                of: regex, in: text as String, range: range, timeout: regexTimeout
-            ) { match, stop in
-                scanned += 1
-                // The output so far ends where this match starts.
-                var length = match.range.location + growth
-                var output = ""
-                func append(_ count: Int, _ piece: () -> String) -> Bool {
-                    guard length + count <= limit else { return false }
-                    length += count
-                    output += piece()
-                    return true
-                }
-                var fits = true
-                for part in parts where fits {
-                    switch part {
-                    case .literal(let literal):
-                        fits = append(literal.utf16.count) { literal }
-                    case .capture(let group):
-                        guard group < match.numberOfRanges else { continue }
-                        let captured = match.range(at: group)
-                        guard captured.location != NSNotFound else { continue }
-                        fits = append(captured.length) { text.substring(with: captured) }
+            let captureCount = regex.numberOfCaptureGroups
+            var script = ReplaceRuleScript(replacement: rule.replacement)
+            let fixedParts = script == nil ? templateParts(rule.replacement, captureCount: captureCount) : []
+            var scriptFailure: String?
+            func enumerate() -> Bool {
+                RegexMatching.enumerateMatches(
+                    of: regex, in: text as String, range: range, timeout: regexTimeout
+                ) { match, stop in
+                    scanned += 1
+                    let parts: [TemplatePart]
+                    if var running = script {
+                        let outcome = running.run(on: text.substring(with: match.range))
+                        script = running
+                        switch outcome {
+                        case .output(let output):
+                            let scripted = templateParts(ReplaceRuleScript.quoted(output), captureCount: captureCount)
+                            // Java's `appendReplacement` throws on a `$n` past the pattern's
+                            // groups, and `ContentProcessor` keeps the text: a script that
+                            // returns 「總價 $100」 under a group-less pattern leaves it alone
+                            // instead of losing「$1」.
+                            if let group = scripted.lazy.compactMap(\.captureGroup).first(where: { $0 > captureCount }) {
+                                scriptFailure = "No group \(group)"
+                                stop = true
+                                return
+                            }
+                            parts = scripted
+                        case .failed(let message):
+                            scriptFailure = message
+                            stop = true
+                            return
+                        }
+                    } else {
+                        parts = fixedParts
                     }
+                    // The output so far ends where this match starts.
+                    var length = match.range.location + growth
+                    var output = ""
+                    func append(_ count: Int, _ piece: () -> String) -> Bool {
+                        guard length + count <= limit else { return false }
+                        length += count
+                        output += piece()
+                        return true
+                    }
+                    var fits = true
+                    for part in parts where fits {
+                        switch part {
+                        case .literal(let literal):
+                            fits = append(literal.utf16.count) { literal }
+                        case .capture(let group):
+                            guard group < match.numberOfRanges else { continue }
+                            let captured = match.range(at: group)
+                            guard captured.location != NSNotFound else { continue }
+                            fits = append(captured.length) { text.substring(with: captured) }
+                        }
+                    }
+                    guard fits else {
+                        exceeded = true
+                        stop = true
+                        return
+                    }
+                    growth += output.utf16.count - match.range.length
+                    edits.append(Edit(range: match.range, text: output))
                 }
-                guard fits else {
-                    exceeded = true
-                    stop = true
-                    return
-                }
-                growth += output.utf16.count - match.range.length
-                edits.append(Edit(range: match.range, text: output))
             }
+            let completed: Bool
+            if script != nil {
+                completed = SourcePerfTrace.span(
+                    "replace.script",
+                    "runs=\(script?.runs ?? 0) units=\(range.length) main=\(Thread.isMainThread)"
+                ) { enumerate() }
+            } else {
+                completed = enumerate()
+            }
+            if let scriptFailure { return .scriptFailed(scriptFailure) }
             guard completed else { return .timedOut }
         } else {
             let replacementLength = rule.replacement.utf16.count
@@ -280,13 +343,17 @@ enum ReplaceRuleEngine {
     private enum TemplatePart {
         case literal(String)
         case capture(Int)
+
+        var captureGroup: Int? {
+            if case .capture(let group) = self { return group }
+            return nil
+        }
     }
 
     /// Foundation already uses Legado's $0/$1 syntax. Backslashes escape the
     /// next character; converting $1 to \1 made it the literal character 1.
     private static func templateParts(_ template: String, captureCount: Int) -> [TemplatePart] {
         let units = Array(template.utf16)
-        let maxDigits = String(captureCount).count
         var parts: [TemplatePart] = []
         var literal: [UInt16] = []
         var index = 0
@@ -304,12 +371,16 @@ enum ReplaceRuleEngine {
                 index += 1
             } else if unit == 36, index < units.count, (48...57).contains(units[index]) {
                 flush()
-                var group = 0
-                var digits = 0
-                while index < units.count, digits < maxDigits, (48...57).contains(units[index]) {
-                    group = group * 10 + Int(units[index] - 48)
+                // Java's `appendReplacement`: the first digit always, then each further one
+                // only while the number it makes is still a group, so with ten groups
+                // `$12` is group 1 and a literal 2.
+                var group = Int(units[index] - 48)
+                index += 1
+                while index < units.count, (48...57).contains(units[index]) {
+                    let longer = group * 10 + Int(units[index] - 48)
+                    guard longer <= captureCount else { break }
+                    group = longer
                     index += 1
-                    digits += 1
                 }
                 parts.append(.capture(group))
             } else if unit != 92 {

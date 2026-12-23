@@ -33,15 +33,10 @@ extension View {
         modifier(FloatingSurfaceModifier(shape: shape, fill: fill, glowTint: glowTint))
     }
 
-    /// The floating surface without the 光暈, for a surface something else clips —
-    /// a glow drawn behind it could never show past the clip anyway.
+    /// The floating surface without the 光暈.
     ///
-    /// 現代's book card is the caller: its surface is the popover's, handed over
-    /// through `presentationBackground`, and the popover clips it to its own
-    /// rounded shape and cuts the arrow out of it.
-    ///
-    /// The reading assistant's composer and the controls floating with it are the other
-    /// callers: glass samples the glow drawn behind it, so the whole input surface turns
+    /// The reading assistant's composer and the controls floating with it need this:
+    /// glass samples the glow drawn behind it, so the whole input surface turns
     /// accent-tinted, reads as a focused field, and its placeholder loses contrast.
     func floatingSurfaceBackground<SurfaceShape: Shape>(
         in shape: SurfaceShape,
@@ -102,6 +97,9 @@ private struct InterfaceSurfaceModifier<SurfaceShape: Shape>: ViewModifier {
     /// layer, where the system design puts glass unconditionally. Content-layer
     /// cards pass 分組卡片, which is opt-in.
     let glassAllowed: Bool
+    /// How far the glass overhangs the shape top and bottom. Only list rows pass one:
+    /// see `InterfaceSectionSurfaceModifier`.
+    var glassVerticalBleed: CGFloat = 0
 
     @Bindable private var settings = GlobalSettings.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -141,12 +139,12 @@ private struct InterfaceSurfaceModifier<SurfaceShape: Shape>: ViewModifier {
                         AppearanceCardArtwork(layer: cardLayer, paintOpacity: paintOpacity)
                             .clipShape(shape)
                     )
-                    .modifier(FrostedGlassBackground(shape: shape))
+                    .modifier(FrostedGlassBackground(shape: shape, verticalBleed: glassVerticalBleed))
             } else {
                 content
                     // Fades in over the blur as 透明度 drops; invisible at 100%.
                     .background(fill.opacity(paintOpacity), in: shape)
-                    .modifier(FrostedGlassBackground(shape: shape))
+                    .modifier(FrostedGlassBackground(shape: shape, verticalBleed: glassVerticalBleed))
             }
         } else if let cardLayer {
             // Without glass the artwork replaces the plain fill entirely — a card
@@ -241,10 +239,20 @@ private struct InterfaceCardSurfaceModifier<SurfaceShape: Shape>: ViewModifier {
 ///
 /// `listRowBackground` paints this per row and the list clips it to the card's
 /// rounded corners, so the surface is a plain rectangle and the rounding stays the
-/// list's job. One consequence on iOS 26: each row carries its own glass edge, so
-/// row boundaries inside a section can show a faint seam that a single section-wide
-/// glass would not have. SwiftUI has no section-level material to paint instead; if
-/// one ships, this is the place to switch.
+/// list's job. SwiftUI has no section-level background, and each row's background
+/// lives in its own cell, so a section's glass is necessarily one glass per row.
+///
+/// iOS 26 glass draws a lit rim along every edge of its shape. Drawn per row, that put
+/// a bright rim on the bottom of one row and the top of the next — a glowing groove
+/// between every pair of rows instead of a hairline (FB-205; `glassEffectUnion` cannot
+/// merge them, the rows are in different cells). So the row's glass overhangs the row
+/// top and bottom by `DSLayout.interfaceSectionGlassBleed` and the row background clips
+/// the overhang itself: the rims fall outside what is drawn, and adjacent rows read as
+/// one continuous surface with the list's own separator between them.
+///
+/// The clip is ours, not the list's. An inset-grouped list clips each row's background
+/// to the row; a `.plain` list does not, so there the next row's overhang was drawn
+/// over the row above it and blurred its text and switch (FB-301, 替換規則).
 private struct InterfaceSectionSurfaceModifier: ViewModifier {
     let fill: Color
 
@@ -256,9 +264,11 @@ private struct InterfaceSectionSurfaceModifier: ViewModifier {
                 InterfaceSurfaceModifier(
                     shape: Rectangle(),
                     fill: fill,
-                    glassAllowed: settings.interfaceGlassCards
+                    glassAllowed: settings.interfaceGlassCards,
+                    glassVerticalBleed: DSLayout.interfaceSectionGlassBleed
                 )
             )
+            .clipped()
         )
     }
 }
@@ -286,11 +296,23 @@ private struct FloatingSurfaceModifier<SurfaceShape: Shape>: ViewModifier {
 /// in the Xcode 26 SDK, and the project still has to compile on older toolchains.
 private struct FrostedGlassBackground<SurfaceShape: Shape>: ViewModifier {
     let shape: SurfaceShape
+    /// Glass only: the material below has no rim, so it never needs to overhang.
+    let verticalBleed: CGFloat
 
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: shape)
+            if verticalBleed > 0 {
+                // The glass needs a view taller than the content: it never draws past
+                // its own view's frame, however far its shape's path reaches.
+                content.background {
+                    Color.clear
+                        .glassEffect(.regular, in: shape)
+                        .padding(.vertical, -verticalBleed)
+                }
+            } else {
+                content.glassEffect(.regular, in: shape)
+            }
         } else {
             content.background(.regularMaterial, in: shape)
         }
@@ -441,4 +463,19 @@ private struct InterfaceGlowModifier<SurfaceShape: Shape>: ViewModifier {
         .softScrollEdges()
         .scrollContentBackground(.hidden)
     }
+}
+
+/// A `.plain` list does not clip a row's background, so the surface clips its own
+/// overhang: each row's text stays readable with 分組卡片 on (FB-301).
+#Preview("界面效果 — plain 清單") {
+    List {
+        ForEach(0..<4, id: \.self) { index in
+            Text("第 \(index + 1) 列")
+                .font(DSFont.body)
+                .interfaceSectionSurface()
+        }
+    }
+    .listStyle(.plain)
+    .scrollContentBackground(.hidden)
+    .background(DSColor.groupedBackground)
 }

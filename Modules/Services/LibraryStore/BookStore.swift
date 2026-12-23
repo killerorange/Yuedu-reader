@@ -4,25 +4,14 @@ import OSLog
 import os
 import SwiftSoup
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 import WidgetKit
 import ReadiumShared
 import YueduCoreText
-
-extension OnlineBookContentKind {
-    var pipelineKind: BookPipelineKind {
-        switch self {
-        case .audio:
-            return .audio
-        case .manga:
-            return .manga
-        case .video:
-            return .video
-        case .text:
-            return .html
-        }
-    }
-}
 
 // Widget data model — matched with Widget target's BookProgress
 struct WidgetBookProgress: Codable {
@@ -56,18 +45,18 @@ private final class BookRecordStorage {
 }
 
 @MainActor
-class BookStore: @MainActor ObservableObject, BookProvider {
+class BookStore: @MainActor ObservableObject {
     let objectWillChange = ObservableObjectPublisher()
     private let recordStorage = BookRecordStorage()
     /// Every refresh that moved chapters to other indices. An event, not state: the full-screen
     /// reader does not observe the store, so it takes this with `onReceive`.
     let chapterRenumberings = PassthroughSubject<ChapterRenumbering, Never>()
-    private var records: [ReadingBook] {
+    var records: [ReadingBook] {
         get { recordStorage.values }
         set { replaceRecords(newValue) }
     }
 
-    private func replaceRecords(_ value: [ReadingBook], notifyLibraryViews: Bool = true) {
+    func replaceRecords(_ value: [ReadingBook], notifyLibraryViews: Bool = true) {
         if notifyLibraryViews { objectWillChange.send() }
         recordStorage.values = movingChapterListsToStore(value)
         mutationRevision &+= 1
@@ -116,6 +105,9 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         return derived
     }
 
+    // Copies in remote libraries, which the Mac app does not have yet
+    // (Technotes/MacAppPlan-2026-12-14.md).
+    #if os(iOS)
     /// `CopyLookup` (unified library 2c), memoized like `derivedShelf`: per `mutationRevision`
     /// and the remote library connections it was keyed with.
     private struct CopyLookupDerivation {
@@ -134,6 +126,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         copyLookupDerivation.withLock { $0 = CopyLookupDerivation(revision: revision, connections: connections, lookup: lookup) }
         return lookup
     }
+    #endif
 
     /// Only explicit shelf members are exposed to shelf, widget and sync clients.
     var books: [ReadingBook] {
@@ -219,7 +212,6 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// `readingRecordsWritesBlocked` keeps it from its file.
     struct MetadataFileUnwritable: Error {}
 
-
     // Legacy UserDefaults key kept only for one-time migration.
     private let legacyMetaKey = "yd_books_meta"
     private var saveWorkItem: DispatchWorkItem?
@@ -233,6 +225,11 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     private var metadataWritesBlocked = false
     private var lastPersistedPositionSnapshots: [UUID: PersistedPositionSnapshot] = [:]
     private var lastPersistedPositionSaveUptimeByBook: [UUID: TimeInterval] = [:]
+    /// Books whose position moved in memory below the write thresholds and is not on disk
+    /// yet: a page turned inside one chapter. Leaving the foreground writes them
+    /// (`flushPendingMetadataSave`), so the app killed from the switcher reopens on that page
+    /// (FB-183) without a whole-shelf write for every page read.
+    private var positionsAwaitingWrite: Set<UUID> = []
 
     private static let minimumProgressDeltaForMetadataWrite = 0.0025
     private static let minimumAudioTimeDeltaForMetadataWrite: TimeInterval = 30
@@ -255,7 +252,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
 
     /// Every book's table of contents, one file per book beside the shelf file — legado's
     /// chapters table. The shelf file holds the books and a summary of each list.
-    private let chapterStore: BookChapterStore
+    let chapterStore: BookChapterStore
     /// Identifiers and metadata each import read beyond title and author, one sidecar per
     /// copy beside the shelf file (unified library 1b). Never part of a `ReadingBook`.
     let importedMetadata: ImportedMetadataStore
@@ -267,6 +264,9 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// Unified library 5c-4: the one work index of this shelf, `Works/index.json`, refreshed
     /// when a reader of it asks (`WorkIndexService.current()`). Here, beside the stores it is
     /// built from, so Explore's home and the bookshelf's 作品詳情 (5f) share it.
+    // The work index and the metadata filler read book sources and remote libraries, which
+    // the Mac app does not have yet (Technotes/MacAppPlan-2026-12-14.md).
+    #if os(iOS)
     @MainActor lazy var workIndex = WorkIndexService(
         store: self,
         directory: metadataFileURL.deletingLastPathComponent().appendingPathComponent("Works", isDirectory: true)
@@ -284,9 +284,10 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     @MainActor lazy var filledCovers = FilledCoverIndex()
     /// Phase 3d: when the filler runs. Idle until the app marks it active.
     @MainActor lazy var metadataFill = MetadataFillCoordinator(store: self)
+    #endif
     /// Whether the last load read both the shelf and the reading records. Only then may a
     /// book missing from `records` be taken as gone, and its list and settings removed.
-    private var recordsLoadedCompletely = false
+    private(set) var recordsLoadedCompletely = false
 
     /// Where a book read and then taken off the shelf leaves its name for 搜索's 最近閱讀
     /// (`OffShelfReadRecords`). Nil for a store on any shelf but the app's own, which then
@@ -294,7 +295,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     private let offShelfReadRecordsDefaults: UserDefaults?
     /// Where opening a book records its genres for AI 推薦 (Discovery Phase 7a-2). Nil for a
     /// store on any shelf but the app's own.
-    private let readingGenres: ReadingGenreRecorder?
+    private let readingGenres: (any BookOpenRecording)?
 
     /// - Parameter legacyReaderSettingsDefaults: where builds before
     ///   `BookReaderSettingsStore` kept the fixed-page reading mode. Only the app's own
@@ -306,7 +307,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         metadataFileURL: URL = BookStore.booksMetaFileURL,
         legacyReaderSettingsDefaults: UserDefaults? = nil,
         offShelfReadRecordsDefaults: UserDefaults? = nil,
-        readingGenres: ReadingGenreRecorder? = nil
+        readingGenres: (any BookOpenRecording)? = nil
     ) {
         self.metadataFileURL = metadataFileURL
         self.offShelfReadRecordsDefaults = offShelfReadRecordsDefaults
@@ -334,10 +335,14 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         // One book per work (feedback #16): the app's own shelf — its file, and the store that
         // takes its off-shelf records — merges copies of one work once per launch. A store on
         // any other shelf (every test's) never does.
+        #if os(iOS)
+        // Not on the Mac yet: merging copies of one work reads the work index
+        // (Technotes/MacAppPlan-2026-12-14.md).
         if shelfLoaded && readingRecordsLoaded, metadataFileURL == Self.booksMetaFileURL,
            offShelfReadRecordsDefaults != nil {
             ShelfWorkLaunchMerge.schedule(store: self)
         }
+        #endif
         if let legacyReaderSettingsDefaults {
             readerSettings.migrateLegacyFixedPageReadingModes(
                 from: legacyReaderSettingsDefaults,
@@ -346,16 +351,6 @@ class BookStore: @MainActor ObservableObject, BookProvider {
                 removesUnknownKeys: shelfLoaded && readingRecordsLoaded
             )
         }
-    }
-
-    // MARK: Read Book Content
-
-    nonisolated func content(for book: ReadingBook) -> String {
-        let url = documentsURL(for: book.contentFilename)
-        if book.resolvedPipelineKind == .txt {
-            return (try? TXTFileReader.readTextFile(url: url)) ?? ""
-        }
-        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
 
     nonisolated func package(forLocalBook book: ReadingBook) throws -> BookPackage {
@@ -383,381 +378,6 @@ class BookStore: @MainActor ObservableObject, BookProvider {
             throw ReaderError.unsupportedFormat("有聲書使用獨立的音訊播放器，無 CoreText 套件")
         case .video:
             throw ReaderError.unsupportedFormat("影片使用獨立的影片播放器，無 CoreText 套件")
-        }
-    }
-
-    // MARK: Import TXT File
-
-    @MainActor @discardableResult
-    func importTxt(url: URL, title: String? = nil, author: String? = nil) async throws -> ReadingBook {
-        let fallbackTitle = title ?? url.deletingPathExtension().lastPathComponent
-        let filename = "\(UUID().uuidString).txt"
-        let destination = documentsURL(for: filename)
-
-        let worker = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            let metadataStart = ProcessInfo.processInfo.systemUptime
-            let metadata = try SourcePerfTrace.span(
-                "txt.import.metadata",
-                "bytes=\((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)"
-            ) {
-                try TXTMetadataProbe.probe(
-                    url: url,
-                    fallbackTitle: fallbackTitle
-                )
-            }
-            AppLogger.info(
-                "[ImportTrace][BookStore.importTxt] stage=metadataProbe "
-                    + "elapsedMs=\(String(format: "%.1f", (ProcessInfo.processInfo.systemUptime - metadataStart) * 1_000))"
-            )
-
-            try Task.checkCancellation()
-            let persistenceStart = ProcessInfo.processInfo.systemUptime
-            try SourcePerfTrace.span(
-                "txt.import.persist",
-                "bytes=\((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)"
-            ) {
-                try TXTFilePersistence.persistOriginal(
-                    source: url,
-                    destination: destination
-                )
-            }
-            AppLogger.info(
-                "[ImportTrace][BookStore.importTxt] stage=filePersistence "
-                    + "elapsedMs=\(String(format: "%.1f", (ProcessInfo.processInfo.systemUptime - persistenceStart) * 1_000))"
-            )
-            try Task.checkCancellation()
-            return metadata
-        }
-
-        let metadata: TXTBookMetadata
-        do {
-            metadata = try await withTaskCancellationHandler {
-                try await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
-        } catch {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                do {
-                    try FileManager.default.removeItem(at: destination)
-                } catch let cleanupError {
-                    AppLogger.error(
-                        "Failed to clean cancelled TXT import: \(cleanupError.localizedDescription)"
-                    )
-                }
-            }
-            throw error
-        }
-
-        var book = ReadingBook(
-            title: title ?? metadata.title,
-            author: author ?? metadata.author ?? "未知作者",
-            source: "local",
-            contentFilename: filename
-        )
-        book.contentPipelineKind = .txt
-        let importedBook = book
-
-        do {
-            try Task.checkCancellation()
-            // The header's 文案 and 标签, beside the copy before it joins the shelf, so the
-            // metadata filler (set off by the shelf change) reads them and asks only for the rest.
-            if let header = ImportedMetadataCapture.txt(copy: importedBook, metadata: metadata) {
-                importedMetadata.write(header)
-            }
-            records.insert(importedBook, at: 0)
-            saveMeta()
-        } catch {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                do {
-                    try FileManager.default.removeItem(at: destination)
-                } catch let cleanupError {
-                    AppLogger.error(
-                        "Failed to clean uncommitted TXT import: \(cleanupError.localizedDescription)"
-                    )
-                }
-            }
-            throw error
-        }
-        return importedBook
-    }
-
-    @discardableResult
-    func importMarkdown(
-        url: URL,
-        title: String? = nil,
-        author: String = "未知作者"
-    ) async throws -> ReadingBook {
-        let bookTitle = title ?? url.deletingPathExtension().lastPathComponent
-        let ext = normalizedMarkdownExtension(url.pathExtension.lowercased())
-        return try await importLocalTextFile(
-            url: url,
-            title: bookTitle,
-            author: author,
-            fileExtension: ext
-        )
-    }
-
-    // MARK: Import Local Manga Archive
-
-    @discardableResult
-    nonisolated func importLocalManga(
-        url: URL,
-        title: String? = nil,
-        author: String? = nil
-    ) async throws -> ReadingBook {
-        let info = try await LocalMangaArchive.inspect(url: url)
-        let uuid = UUID().uuidString
-        let ext = url.pathExtension.lowercased() == "zip" ? "zip" : "cbz"
-        let filename = "\(uuid).\(ext)"
-        let destURL = documentsURL(for: filename)
-        var coverFilename: String?
-
-        func cleanupImportedFiles() {
-            try? FileManager.default.removeItem(at: destURL)
-            if let coverFilename {
-                try? FileManager.default.removeItem(at: StorageLocations.coverFile(coverFilename))
-            }
-        }
-
-        do {
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try FileManager.default.removeItem(at: destURL)
-            }
-            try BookFileProtection.copy(from: url, to: destURL)
-
-            let resolvedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : info.title
-            let resolvedAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? author!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : info.author
-
-            if let cover = await LocalMangaArchive.coverImageData(from: destURL),
-               UIImage(data: cover.data) != nil {
-                let coverExt = cover.fileExtension.isEmpty ? "jpg" : cover.fileExtension
-                let candidate = "\(uuid)_cover.\(coverExt)"
-                try cover.data.write(to: StorageLocations.coverFile(candidate))
-                coverFilename = candidate
-            }
-
-            var imported = ReadingBook(
-                title: resolvedTitle,
-                author: resolvedAuthor,
-                source: "local_manga",
-                contentFilename: filename
-            )
-            imported.contentPipelineKind = .manga
-            imported.onlineChapters = [
-                OnlineChapterRef(index: 0, title: info.chapterTitle, url: filename)
-            ]
-            imported.coverImagePath = coverFilename
-            // Pages are read straight from the archive copied above; nothing is extracted.
-
-            let importedBook = imported
-            await MainActor.run {
-                self.records.insert(importedBook, at: 0)
-                self.saveMeta()
-            }
-            return importedBook
-        } catch {
-            cleanupImportedFiles()
-            throw error
-        }
-    }
-
-    // MARK: Import Local PDF
-
-    /// Import a PDF as a `.fixedPage` book: the file stays in Documents, the whole
-    /// document is one chapter (so page numbers stay absolute), and the PDF's own
-    /// bookmarks become the reader's table of contents.
-    @discardableResult
-    nonisolated func importLocalPDF(
-        url: URL,
-        title: String? = nil,
-        author: String? = nil
-    ) async throws -> ReadingBook {
-        try Task.checkCancellation()
-        let info = try LocalPDFArchive.inspect(url: url)
-        let uuid = UUID().uuidString
-        let filename = "\(uuid).pdf"
-        let destURL = documentsURL(for: filename)
-        var coverFilename: String?
-
-        func cleanupImportedFiles() {
-            try? FileManager.default.removeItem(at: destURL)
-            if let coverFilename {
-                try? FileManager.default.removeItem(at: StorageLocations.coverFile(coverFilename))
-            }
-        }
-
-        do {
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try FileManager.default.removeItem(at: destURL)
-            }
-            try BookFileProtection.copy(from: url, to: destURL)
-
-            let resolvedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : info.title
-            let resolvedAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? author!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : info.author
-
-            if let coverData = LocalPDFArchive.coverImageData(from: destURL) {
-                let candidate = "\(uuid)_cover.jpg"
-                try coverData.write(to: StorageLocations.coverFile(candidate))
-                coverFilename = candidate
-            }
-
-            var imported = ReadingBook(
-                title: resolvedTitle,
-                author: resolvedAuthor,
-                source: "local_pdf",
-                contentFilename: filename
-            )
-            imported.contentPipelineKind = .fixedPage
-            imported.onlineChapters = [
-                LocalPDFArchive.chapterRef(
-                    for: info,
-                    filename: filename,
-                    bookTitle: resolvedTitle
-                )
-            ]
-            imported.coverImagePath = coverFilename
-
-            let importedBook = imported
-            try await MainActor.run {
-                try Task.checkCancellation()
-                self.records.insert(importedBook, at: 0)
-                self.saveMeta()
-            }
-            return importedBook
-        } catch {
-            cleanupImportedFiles()
-            throw error
-        }
-    }
-
-    // MARK: Import Local Audiobook
-
-    @discardableResult
-    nonisolated func importLocalAudiobook(
-        url: URL,
-        title: String? = nil,
-        author: String? = nil
-    ) async throws -> ReadingBook {
-        let info = try await LocalAudiobookArchive.inspect(url: url)
-        let uuid = UUID().uuidString
-        let contentFilename = info.isArchive
-            ? "local_audio/\(uuid)"
-            : "\(uuid).\(url.pathExtension.lowercased())"
-        let contentURL = documentsURL(for: contentFilename)
-        var coverFilename: String?
-
-        func cleanupImportedFiles() {
-            try? FileManager.default.removeItem(at: contentURL)
-            if let coverFilename {
-                try? FileManager.default.removeItem(at: StorageLocations.coverFile(coverFilename))
-            }
-        }
-
-        do {
-            let resolvedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : info.title
-            let resolvedAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? author!.trimmingCharacters(in: .whitespacesAndNewlines)
-                : info.author
-
-            let chapters: [OnlineChapterRef]
-            if info.isArchive {
-                let extracted = try await LocalAudiobookArchive.extractAudioEntries(from: url, to: contentURL)
-                chapters = extracted.enumerated().map { index, chapter in
-                    OnlineChapterRef(
-                        index: index,
-                        title: chapter.title,
-                        url: "local_audio/\(uuid)/\(chapter.filename)"
-                    )
-                }
-            } else {
-                if FileManager.default.fileExists(atPath: contentURL.path) {
-                    try FileManager.default.removeItem(at: contentURL)
-                }
-                try BookFileProtection.copy(from: url, to: contentURL)
-                chapters = info.chapterSeeds.enumerated().map { index, seed in
-                    OnlineChapterRef(
-                        index: index,
-                        title: seed.title,
-                        url: contentFilename,
-                        audioStartSeconds: seed.audioStartSeconds,
-                        audioDurationSeconds: seed.audioDurationSeconds
-                    )
-                }
-            }
-
-            if let data = info.coverImageData,
-               let image = UIImage(data: data),
-               let jpeg = image.jpegData(compressionQuality: 0.88) {
-                let candidate = "\(uuid)_cover.jpg"
-                try jpeg.write(to: StorageLocations.coverFile(candidate))
-                coverFilename = candidate
-            }
-
-            var imported = ReadingBook(
-                title: resolvedTitle,
-                author: resolvedAuthor,
-                source: "local_audio",
-                contentFilename: contentFilename
-            )
-            imported.contentPipelineKind = .audio
-            imported.onlineChapters = chapters
-            imported.coverImagePath = coverFilename
-
-            let importedBook = imported
-            await MainActor.run {
-                self.records.insert(importedBook, at: 0)
-                self.saveMeta()
-            }
-            return importedBook
-        } catch {
-            cleanupImportedFiles()
-            throw error
-        }
-    }
-
-    private func importLocalTextFile(
-        url: URL,
-        title: String,
-        author: String,
-        fileExtension: String
-    ) async throws -> ReadingBook {
-        let filename = "\(UUID().uuidString).\(fileExtension)"
-        let destURL = documentsURL(for: filename)
-        try await Self.persistOriginalOffMain(source: url, destination: destURL)
-
-        var book = ReadingBook(title: title, author: author, source: "local", contentFilename: filename)
-        book.contentPipelineKind = .txt
-        records.insert(book, at: 0)
-        saveMeta()
-        return book
-    }
-
-    /// The copy of a text book into the library, off the main actor: a file a provider has
-    /// not downloaded blocks its reader until the download ends, which on the main thread
-    /// is the scene-update watchdog (Crashlytics e592cad9).
-    @concurrent
-    private nonisolated static func persistOriginalOffMain(source: URL, destination: URL) async throws {
-        try TXTFilePersistence.persistOriginal(source: source, destination: destination)
-    }
-
-    private func normalizedMarkdownExtension(_ ext: String) -> String {
-        switch ext {
-        case "markdown":
-            return "markdown"
-        default:
-            return "md"
         }
     }
 
@@ -1025,6 +645,24 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         saveMeta()
     }
 
+    /// Pins or unpins several books in one pass and saves once. The last of `bookIds` comes out
+    /// on top, as pinning them one after another leaves them.
+    func setPinned(_ pinned: Bool, bookIds: [UUID]) {
+        let now = Date()
+        let order = Dictionary(bookIds.enumerated().map { ($1, $0) }, uniquingKeysWith: { _, last in last })
+        var updated = records
+        var changed = false
+        for index in updated.indices {
+            guard let place = order[updated[index].id], updated[index].isPinned != pinned else { continue }
+            // Backwards from now: a millisecond apart, none in the future.
+            updated[index].pinnedAt = pinned ? now.addingTimeInterval(Double(place + 1 - bookIds.count) / 1000) : nil
+            changed = true
+        }
+        guard changed else { return }
+        records = updated
+        saveMeta()
+    }
+
     /// The audiobook player's play mode for this book (legado-E / MD3 `Book.setPlayMode`).
     func setAudioPlayMode(bookId: UUID, mode: AudiobookPlayMode) {
         guard let idx = records.firstIndex(where: { $0.id == bookId }),
@@ -1051,7 +689,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         // Opening the book counts as acknowledging any new chapters.
         records[idx].hasNewChapterUpdate = false
         saveMeta()
-        readingGenres?.bookOpened(records[idx], metadata: importedMetadata, sources: .shared)
+        readingGenres?.bookOpened(records[idx], metadata: importedMetadata)
     }
 
     /// 從繼續閱讀移除 (unified library 5d-3c): out of 繼續閱讀 until the book is opened again.
@@ -1121,41 +759,6 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         }
     }
 
-    func replaceOfflineDownloadTask(
-        bookId: UUID,
-        task: BookOfflineDownloadTask,
-        isRunning: Bool
-    ) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        let previousRequestedIndices = records[idx].offlineDownloadTask?.requestedIndices
-        let state = task.derivedState(isRunning: isRunning)
-        // Every table-of-contents refresh reconciles each downloaded book's task, almost
-        // always to what it already is. That used to publish the store and write the whole
-        // shelf at once, per downloaded book, on every launch.
-        if records[idx].offlineDownloadTask == task,
-           records[idx].offlineDownloadState == state,
-           records[idx].downloadedChapterCount == task.completedChapterCount {
-            return
-        }
-        // One assignment: each one publishes the store to every view on it.
-        var updated = records[idx]
-        updated.offlineDownloadTask = task
-        updated.offlineDownloadState = state
-        updated.downloadedChapterCount = task.completedChapterCount
-        records[idx] = updated
-        let targetsChanged = previousRequestedIndices != task.requestedIndices
-        switch state {
-        case .available, .partial, .paused, .failed:
-            saveMetaImmediately()
-        case .none, .downloading:
-            targetsChanged ? saveMetaImmediately() : saveMeta()
-        }
-        // The single write funnel for download progress, and therefore the only place the
-        // Live Activity needs to hear from. Observing `$records` instead would fire for every
-        // unrelated shelf edit.
-        DownloadLiveActivityController.refresh(books: books)
-    }
-
     func clearOfflineDownloadTask(bookId: UUID) {
         guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
         records[idx].offlineDownloadTask = nil
@@ -1181,23 +784,6 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         return libraryBook
     }
 
-    /// Finds a shelf book by its source-qualified online identity — or, `onShelf: false`, a
-    /// book only read: what 立即閱讀 keeps while its reader is open, and leaves behind when
-    /// the app ends before the reader closes.
-    ///
-    /// A detail URL is not globally unique: aggregation sources can expose the
-    /// same site URL under different source rules. Keeping `bookSourceId` in the
-    /// key lets those source variants coexist, matching the MD3 shelf model,
-    /// while repeated opens of the same source reuse one shelf item.
-    func onlineBook(sourceId: UUID?, bookInfoURL: String?, onShelf: Bool = true) -> ReadingBook? {
-        let urlKey = OnlineBookURLKey.normalize(bookInfoURL)
-        guard !urlKey.isEmpty else { return nil }
-        return records.first { book in
-            guard book.isInBookshelf == onShelf, book.isOnline, book.bookSourceId == sourceId else { return false }
-            return OnlineBookURLKey.normalize(book.bookInfoURL ?? book.source) == urlKey
-        }
-    }
-
     // MARK: Bookmark Management
 
     func addBookmark(bookId: UUID, bookmark: Bookmark) {
@@ -1206,9 +792,16 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         if bookmark.textVersion == nil {
             bookmark.textVersion = ConvertedTextVersions.shared.version(for: bookId.uuidString)
         }
+        if bookmark.txtIndex == nil {
+            bookmark.txtIndex = TXTIndexIdentities.shared.stamp(for: bookId.uuidString)
+        }
+        if bookmark.offsetSpace == nil {
+            bookmark.offsetSpace = records[idx].currentOffsetSpace
+        }
         // Prevent duplicate bookmarks at the same stable position.
         // Top-bar bookmarks write chapter-start positions, so they share one per chapter.
-        if records[idx].bookmarks.contains(where: { $0.hasSameStableLocation(as: bookmark) }) { return }
+        // One of another text version or chapter index stands at other words: no duplicate of it.
+        if records[idx].bookmarksOnPages.contains(where: { $0.hasSameStableLocation(as: bookmark) }) { return }
         records[idx].bookmarks.append(bookmark)
         records[idx].bookmarks = records[idx].bookmarks.sortedByStablePosition()
         saveMeta()
@@ -1224,7 +817,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// mark other words, and belong to no page here.
     func pageBookmarks(bookId: UUID, in range: ReaderPageBookmarkRange) -> [Bookmark] {
         guard let book = records.first(where: { $0.id == bookId }) else { return [] }
-        return range.pageBookmarks(in: book.bookmarks.indexingReadText(of: bookId))
+        return range.pageBookmarks(in: book.bookmarksOnPages)
     }
 
     /// 一頁一個書籤：這頁沒有就加一個（位置記在頁首），已經有就把整頁範圍內的書籤都移除。
@@ -1238,14 +831,16 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         range: ReaderPageBookmarkRange, excerpt: String
     ) -> Bool {
         guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return false }
-        let existing = range.pageBookmarks(in: records[idx].bookmarks.indexingReadText(of: bookId))
+        let existing = range.pageBookmarks(in: records[idx].bookmarksOnPages)
         if existing.isEmpty {
             records[idx].bookmarks.append(Bookmark(
                 chapterIndex: chapterIndex,
                 chapterTitle: chapterTitle,
                 position: range.bookmarkPosition,
                 excerpt: excerpt,
-                textVersion: ConvertedTextVersions.shared.version(for: bookId.uuidString)
+                textVersion: ConvertedTextVersions.shared.version(for: bookId.uuidString),
+                txtIndex: TXTIndexIdentities.shared.stamp(for: bookId.uuidString),
+                offsetSpace: records[idx].currentOffsetSpace
             ))
             records[idx].bookmarks = records[idx].bookmarks.sortedByStablePosition()
             saveMeta()
@@ -1272,109 +867,6 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         return true
     }
 
-    func addTextAnnotation(
-        bookId: UUID,
-        chapterIndex: Int,
-        chapterTitle: String,
-        position: CoreTextReadingPosition,
-        length: Int,
-        excerpt: String,
-        style: AnnotationStyle = .underline,
-        color: AnnotationColor = .yellow,
-        note: String? = nil
-    ) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        let safeLength = max(1, length)
-        let targetRange = NSRange(location: position.charOffset, length: safeLength)
-        // Another text version's highlights index other words; they neither merge nor move.
-        let existingAnnotations = records[idx].bookmarks.indexingReadText(of: bookId).compactMap(\.coreTextTextAnnotation)
-        // 改顏色／樣式時範圍不變，舊標註會被下面的 removeExact 拿掉。新標註要接手它的身分
-        // （id、筆記、建立時間、摘錄），否則「換個顏色」等於刪掉重畫一條新的。
-        let replaced = existingAnnotations.first {
-            $0.spineIndex == position.spineIndex && NSEqualRanges($0.range, targetRange)
-        }
-        let newAnnotation = CoreTextTextAnnotation(
-            id: replaced?.id ?? UUID(),
-            spineIndex: position.spineIndex,
-            range: targetRange,
-            style: style,
-            color: color,
-            note: note ?? replaced?.note
-        )
-        // 若同一範圍已有標註（改顏色/樣式時範圍不變），先移除舊的，避免新舊兩色並存。
-        // 全新選取不會精確命中既有範圍，removeExact 為 no-op。
-        let (cleaned, replacedIDs) = AnnotationStore.removeExact(
-            spineIndex: position.spineIndex,
-            range: targetRange,
-            from: existingAnnotations
-        )
-        let annotation: CoreTextTextAnnotation
-        let absorbedIDs: [UUID]
-        switch AnnotationStore.merge(newAnnotation, into: cleaned).editResult {
-        case .created(let created):
-            annotation = created
-            absorbedIDs = []
-        case .updated(let updated):
-            annotation = updated
-            absorbedIDs = [updated.id]
-        case .merged(let merged, absorbedIDs: let ids):
-            annotation = merged
-            absorbedIDs = ids
-        }
-
-        // 只換掉這次被取代或併入的標註，其他劃線原封不動。以前是把全書劃線整批刪掉再從範圍重建，
-        // 別條的 id、建立時間、摘錄全被洗掉（見 BookStoreTextAnnotationTests）。
-        let consumedIDs = Set(replacedIDs).union(absorbedIDs)
-        let consumed = records[idx].bookmarks.filter { consumedIDs.contains($0.id) }
-        records[idx].bookmarks.removeAll { consumedIDs.contains($0.id) }
-
-        // 沒選到文字時呼叫端送的是頁面開頭（`currentPageExcerpt`），所以範圍沒變就沿用原本的摘錄；
-        // 原本是空的（例如被舊版清掉）才用這次送來的。範圍變大時舊摘錄只涵蓋其中一段，改用這次的。
-        let replacedExcerpt = replaced.flatMap { old in consumed.first { $0.id == old.id }?.excerpt } ?? ""
-        let keepsReplacedExcerpt = NSEqualRanges(annotation.range, targetRange) && !replacedExcerpt.isEmpty
-        records[idx].bookmarks.append(Bookmark(
-            chapterIndex: chapterIndex,
-            chapterTitle: chapterTitle,
-            position: CoreTextReadingPosition(spineIndex: annotation.spineIndex, charOffset: annotation.startOffset),
-            length: annotation.range.length,
-            kind: annotation.style == .highlight ? .highlight : .underline,
-            note: annotation.note ?? "",
-            excerpt: keepsReplacedExcerpt ? replacedExcerpt : excerpt,
-            id: annotation.id,
-            date: consumed.map(\.date).min() ?? Date(),
-            annotationStyle: annotation.style,
-            annotationColor: annotation.color,
-            textVersion: ConvertedTextVersions.shared.version(for: bookId.uuidString)
-        ))
-        records[idx].bookmarks = records[idx].bookmarks.sortedByStablePosition()
-        saveMeta()
-    }
-
-    func removeTextAnnotation(
-        bookId: UUID,
-        position: CoreTextReadingPosition,
-        length: Int,
-        style: AnnotationStyle = .underline,
-        color: AnnotationColor = .yellow
-    ) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        let range = NSRange(location: position.charOffset, length: max(1, length))
-        let (_, removedIDs) = AnnotationStore.removeExact(
-            spineIndex: position.spineIndex,
-            range: range,
-            from: records[idx].bookmarks.compactMap(\.coreTextTextAnnotation)
-        )
-        guard !removedIDs.isEmpty else {
-            AppLogger.cache("劃線：要刪除的範圍沒有完全相同的標註 spine=\(position.spineIndex) range=\(range)")
-            return
-        }
-        // 只刪命中的那一條。以前會把同章其他劃線重建成空摘錄、新 id、新建立時間。
-        let removedIDSet = Set(removedIDs)
-        records[idx].bookmarks.removeAll { removedIDSet.contains($0.id) }
-        records[idx].bookmarks = records[idx].bookmarks.sortedByStablePosition()
-        saveMeta()
-    }
-
     /// 找出涵蓋指定範圍的標註書籤。
     ///
     /// 新增標註後範圍可能被 `AnnotationStore.merge` 併大，呼叫端不能拿自己送出去的
@@ -1383,7 +875,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         guard let book = records.first(where: { $0.id == bookId }) else { return nil }
         let start = range.location
         let end = range.location + range.length
-        return book.bookmarks.first { bm in
+        return book.bookmarksOnPages.first { bm in
             guard bm.kind == .underline || bm.kind == .highlight else { return false }
             guard bm.position.spineIndex == spineIndex else { return false }
             return bm.position.charOffset <= start
@@ -1401,7 +893,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     }
 
     func isBookmark(bookId: UUID, position: CoreTextReadingPosition) -> Bool {
-        records.first(where: { $0.id == bookId })?.bookmarks.contains(where: {
+        records.first(where: { $0.id == bookId })?.bookmarksOnPages.contains(where: {
             $0.position == position
         }) ?? false
     }
@@ -1542,220 +1034,139 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     }
 
     func delete(bookId: UUID) {
+        delete(bookIds: [bookId])
+    }
+
+    /// Deletes several books at once: one pass over the shelf, one publish, one save. One by
+    /// one, each book searched the shelf, published it and queued a write of all of it.
+    func delete(bookIds: [UUID]) {
+        guard !bookIds.isEmpty else { return }
         // The versions kept beside a shelf book (`ShelfVersionSwitch`) are the same work, and only
         // its 換源 lists them: deleting the book deletes them. A merge relinks them first
         // (`ShelfWorkMerger.absorb`).
-        for version in records where version.versionOf == bookId {
-            delete(bookId: version.id)
+        var versions: [UUID: [UUID]] = [:]
+        for record in records {
+            if let shelved = record.versionOf { versions[shelved, default: []].append(record.id) }
         }
+        var doomed = Set(bookIds)
+        var unvisited = bookIds
+        while let id = unvisited.popLast() {
+            for version in versions[id] ?? [] where doomed.insert(version).inserted { unvisited.append(version) }
+        }
+        let doomedIds = doomed
+        #if os(iOS)
+        // The AI and 朗讀 features keep data per book; the Mac app has neither yet.
         Task { @MainActor in
-            do { try await AICharacterMemoryService.shared.clear(book: bookId) }
-            catch { AppLogger.error("Character memory cleanup failed") }
+            for id in doomedIds {
+                do { try await AICharacterMemoryService.shared.clear(book: id) }
+                catch { AppLogger.error("Character memory cleanup failed") }
+            }
         }
-        if let idx = records.firstIndex(where: { $0.id == bookId }) {
-            let book = records[idx]
+        #endif
+        // A version before the book it belongs to, so the book's own read is the one kept.
+        let books = records.filter { doomedIds.contains($0.id) }
+        let isVersion = { (book: ReadingBook) in book.versionOf.map(doomedIds.contains) ?? false }
+        for book in books.filter(isVersion) + books.filter({ !isVersion($0) }) {
             recordOffShelfRead(book)
-            if book.remoteSource != nil {
-                // Removing a remote shelf reference keeps the same reading record
-                // and explicit offline copy available from its library detail.
-                records[idx].isInBookshelf = false
-                persistReadingRecords()
-                saveMetaImmediately()
-                return
-            }
-            if book.isOnline {
-                // Delete cache directory
-                let cacheDir = StorageLocations.onlineCache.appendingPathComponent(bookId.uuidString)
-                do {
-                    try FileManager.default.removeItem(at: cacheDir)
-                } catch {
-                    AppLogger.cache("Failed to remove cache directory \(cacheDir): \(error)")
-                }
-            } else {
-                do {
-                    let fileUrl = documentsURL(for: book.contentFilename)
-                    try FileManager.default.removeItem(at: fileUrl)
-                } catch {
-                    AppLogger.cache("Failed to remove document file \(book.contentFilename): \(error)")
-                }
-                // A book converted at import keeps its original beside the EPUB.
-                if let original = book.convertedOriginalFilename {
-                    do {
-                        try FileManager.default.removeItem(at: documentsURL(for: original))
-                    } catch {
-                        AppLogger.cache("Failed to remove the converted book's original \(original): \(error)")
-                    }
-                }
-                if book.resolvedPipelineKind == .manga || book.resolvedPipelineKind == .fixedPage {
-                    // Pages extracted at import by builds up to 2.0.7, if this book has any.
-                    LocalMangaArchive.removeLegacyExtractedPages(bookId: book.id)
-                }
-                TXTChapterParser.deleteCachedIndexes(bookId: bookId)
-                // Also delete EPUB font resource directory
-                if book.isLegacyParsedEPUB {
-                    let assetsDir = book.contentFilename.replacingOccurrences(
-                        of: "_epub.json", with: "_epub_assets")
-                    do {
-                        let assetsUrl = documentsURL(for: assetsDir)
-                        try FileManager.default.removeItem(at: assetsUrl)
-                    } catch {
-                        AppLogger.cache("Failed to remove assets directory \(assetsDir): \(error)")
-                    }
-                }
-            }
-            readerSettings.removeSettings(for: bookId)
+        }
+        // Removing a remote shelf reference keeps the same reading record
+        // and explicit offline copy available from its library detail.
+        let unshelved = Set(books.filter { $0.remoteSource != nil }.map(\.id))
+        let removed = books.filter { $0.remoteSource == nil }
+        let removedIds = Set(removed.map(\.id))
+        guard !books.isEmpty else { return }
+        for book in removed {
+            removeFiles(of: book)
             // legado's chapters go with their book (`ForeignKey.CASCADE`); so does the list here.
-            chapterStore.removeChapters(for: bookId)
-            importedMetadata.remove(copyID: bookId)
-            // The 多角色朗讀 cast is keyed by book id and would otherwise outlive the book.
-            let globalSettings = GlobalSettings.shared
-            let remainingRoleVoices = TTSRoleVoiceCast.clearing(bookID: bookId, in: globalSettings.ttsRoleVoices)
+            chapterStore.removeChapters(for: book.id)
+            importedMetadata.remove(copyID: book.id)
+        }
+        readerSettings.removeSettings(for: removedIds)
+        #if os(iOS)
+        // The 多角色朗讀 cast is keyed by book id and would otherwise outlive the book.
+        let globalSettings = GlobalSettings.shared
+        if !globalSettings.ttsRoleVoices.isEmpty {
+            let remainingRoleVoices = removedIds.reduce(globalSettings.ttsRoleVoices) {
+                TTSRoleVoiceCast.clearing(bookID: $1, in: $0)
+            }
             if remainingRoleVoices.count != globalSettings.ttsRoleVoices.count {
                 globalSettings.ttsRoleVoices = remainingRoleVoices
             }
-            // So is the AI's analysis of its chapters and the voices it picked.
-            Task { @MainActor in await AIDialogueCastService.shared.clear(book: bookId) }
-            // Nothing draws this book's covers any more: release their bitmaps. The
-            // files themselves stay where deletion has always left them.
-            let coverSources = [book.coverImagePath, book.originalCoverImagePath]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .map { CoverImageSource.bookCover(filename: $0) }
-            CoverImagePipeline.shared.invalidate(Set(coverSources))
-            records.remove(at: idx)
-            // Its files are gone already: a debounced save lost to an app kill brought the
-            // record back with nothing behind it.
-            saveMetaImmediately()
+        }
+        // So is the AI's analysis of its chapters and the voices it picked.
+        Task { @MainActor in
+            for id in removedIds { await AIDialogueCastService.shared.clear(book: id) }
+        }
+        // Nothing draws these books' covers any more: release their bitmaps. The
+        // files themselves stay where deletion has always left them. The Mac app does
+        // not draw covers through this pipeline yet (Technotes/MacAppPlan-2026-12-14.md).
+        let coverSources = removed.flatMap { [$0.coverImagePath, $0.originalCoverImagePath] }
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .map { CoverImageSource.bookCover(filename: $0) }
+        CoverImagePipeline.shared.invalidate(Set(coverSources))
+        #endif
+        records = records.compactMap { record in
+            if removedIds.contains(record.id) { return nil }
+            guard unshelved.contains(record.id) else { return record }
+            var kept = record
+            kept.isInBookshelf = false
+            return kept
+        }
+        if !unshelved.isEmpty { persistReadingRecords() }
+        // Their files are gone already: a debounced save lost to an app kill brought the
+        // records back with nothing behind them.
+        saveMetaImmediately()
+    }
+
+    /// The files a deleted book leaves on this device.
+    private func removeFiles(of book: ReadingBook) {
+        if book.isOnline {
+            // Delete cache directory
+            let cacheDir = StorageLocations.onlineCache.appendingPathComponent(book.id.uuidString)
+            do {
+                try FileManager.default.removeItem(at: cacheDir)
+            } catch {
+                AppLogger.cache("Failed to remove cache directory \(cacheDir): \(error)")
+            }
+            return
+        }
+        do {
+            let fileUrl = documentsURL(for: book.contentFilename)
+            try FileManager.default.removeItem(at: fileUrl)
+        } catch {
+            AppLogger.cache("Failed to remove document file \(book.contentFilename): \(error)")
+        }
+        // A book converted at import keeps its original beside the EPUB.
+        if let original = book.convertedOriginalFilename {
+            do {
+                try FileManager.default.removeItem(at: documentsURL(for: original))
+            } catch {
+                AppLogger.cache("Failed to remove the converted book's original \(original): \(error)")
+            }
+        }
+        #if os(iOS)
+        // Manga and TXT books are not on the Mac yet.
+        if book.resolvedPipelineKind == .manga || book.resolvedPipelineKind == .fixedPage {
+            // Pages extracted at import by builds up to 2.0.7, if this book has any.
+            LocalMangaArchive.removeLegacyExtractedPages(bookId: book.id)
+        }
+        TXTChapterParser.deleteCachedIndexes(bookId: book.id)
+        #endif
+        // Also delete EPUB font resource directory
+        if book.isLegacyParsedEPUB {
+            let assetsDir = book.contentFilename.replacingOccurrences(
+                of: "_epub.json", with: "_epub_assets")
+            do {
+                let assetsUrl = documentsURL(for: assetsDir)
+                try FileManager.default.removeItem(at: assetsUrl)
+            } catch {
+                AppLogger.cache("Failed to remove assets directory \(assetsDir): \(error)")
+            }
         }
     }
 
-    // MARK: Add Online Book (from book source)
-
-    @discardableResult
-    func addOnlineBook(
-        name: String, author: String,
-        sourceId: UUID, bookInfoURL: String, tocURL: String? = nil,
-        coverUrl: String = "",
-        runtimeVariables: [String: String]? = nil,
-        contentKind: OnlineBookContentKind? = nil,
-        chapters: [OnlineChapterRef],
-        isInBookshelf: Bool = true
-    ) -> ReadingBook {
-        var book = ReadingBook(
-            title: name, author: author, source: bookInfoURL, contentFilename: "")
-        book.isOnline = true
-        book.isInBookshelf = isInBookshelf
-        let inferredKind = Self.inferredOnlineContentKind(
-            explicit: contentKind, sourceId: sourceId, runtimeVariables: runtimeVariables,
-            bookInfoURL: bookInfoURL, tocURL: tocURL
-        )
-        book.contentPipelineKind = inferredKind.pipelineKind
-        book.bookSourceId = sourceId
-        book.bookInfoURL = bookInfoURL
-        book.tocURL = tocURL
-        book.runtimeVariables = runtimeVariables
-        if !coverUrl.isEmpty { book.coverUrl = coverUrl }
-        book.onlineChapters = chapters.map { chapter in
-            var sanitized = chapter
-            sanitized.title = ReaderHTMLUtilities.displayText(fromHTMLFragment: chapter.title)
-            return sanitized
-        }
-        records.insert(book, at: 0)
-        saveMeta()
-        downloadCoverIfNeeded(bookId: book.id, coverUrl: coverUrl, sourceId: sourceId)
-        return book
-    }
-
-    @discardableResult
-    func updateOnlineBookContentKind(bookId: UUID, kind: OnlineBookContentKind) -> Bool {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return false }
-        guard records[idx].isOnline else { return false }
-        let pipelineKind = kind.pipelineKind
-        guard records[idx].contentPipelineKind != pipelineKind else { return false }
-        records[idx].contentPipelineKind = pipelineKind
-        saveMeta()
-        return true
-    }
-
-    /// Promote an online book to the manga pipeline once a fetched chapter turns out
-    /// to be an image page list. Aggregation sources report `bookSourceType == 0`
-    /// (text) even when serving manga, so the only reliable signal is the content
-    /// itself. After this flips, `BookReaderView` reactively swaps to the image
-    /// reader and the change persists for future opens. Idempotent and cheap.
-    ///
-    /// `chapterIndex` is the chapter whose content was detected — the one the text reader
-    /// was opened at. The image reader restores from `mangaChapterIndex`, not the position
-    /// store, so without it a comic opened from 目錄 at any chapter flipped to its first.
-    @discardableResult
-    func upgradeToMangaIfDetected(
-        bookId: UUID, content: String, imageStyle: String? = nil, atChapter chapterIndex: Int
-    ) -> Bool {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return false }
-        guard records[idx].isOnline,
-              records[idx].contentPipelineKind != .manga,
-              records[idx].contentPipelineKind != .video else { return false }
-        guard MangaChapterParser.looksLikeMangaContent(content, imageStyle: imageStyle) else { return false }
-        records[idx].contentPipelineKind = .manga
-        records[idx].mangaChapterIndex = chapterIndex
-        records[idx].mangaPage = 0
-        saveMeta()
-        return true
-    }
-
-    /// Promote an online book to the audio pipeline once a fetched chapter turns
-    /// out to be an audiobook stream. Aggregation sources report `bookSourceType
-    /// == 0` (text) even when serving audiobooks, so the content itself is the
-    /// only reliable signal. After this flips, `BookReaderView` reactively swaps
-    /// to the audio player and the change persists for future opens. Idempotent.
-    /// `chapterIndex` is the chapter whose content was detected, as for comics.
-    @discardableResult
-    func upgradeToAudioIfDetected(bookId: UUID, content: String, atChapter chapterIndex: Int) -> Bool {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return false }
-        guard records[idx].isOnline,
-              records[idx].contentPipelineKind != .manga,
-              records[idx].contentPipelineKind != .audio,
-              records[idx].contentPipelineKind != .video else { return false }
-        guard DirectChapterAudioResolver.looksLikeAudioContent(content) else { return false }
-        records[idx].contentPipelineKind = .audio
-        records[idx].audioChapterIndex = chapterIndex
-        records[idx].audioTimeSeconds = 0
-        saveMeta()
-        return true
-    }
-
-    /// Download a remote cover (with source headers) and store it on the book.
-    /// No-op when the URL is empty or the book already shows a saved cover.
-    func downloadCoverIfNeeded(bookId: UUID, coverUrl: String, sourceId: UUID?) {
-        Task { [weak self] in
-            await self?.downloadCover(bookId: bookId, coverUrl: coverUrl, sourceId: sourceId)
-        }
-    }
-
-    /// `downloadCoverIfNeeded`, returning once the cover is saved or the download failed
-    /// (`BookCoverLoader` logs each failure where it happens).
-    ///
-    /// A downloaded cover whose file is gone — 快取管理 deleted it (feedback #116) — is
-    /// downloaded again under the name its record already has, so the record does not change
-    /// and sync has nothing to send.
-    func downloadCover(bookId: UUID, coverUrl: String, sourceId: UUID?) async {
-        let trimmed = coverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let book = records.first(where: { $0.id == bookId }),
-              !Self.showsSavedCover(book.coverImagePath) else { return }
-
-        let source = sourceId.flatMap { id in BookSourceStore.shared.source(id: id) }
-        CoverDecodeService.shared.registerIfNeeded(coverUrl: trimmed, source: source)
-        let filename = book.coverImagePath.flatMap { $0.isEmpty ? nil : $0 } ?? "\(bookId.uuidString)_cover.jpg"
-        let headers = BookCoverLoader.headers(
-            sourceBaseURL: source?.bookSourceUrl,
-            sourceHeaders: await source?.resolvedHeaders() ?? [:]
-        )
-        guard let saved = await BookCoverLoader.downloadAndSave(
-            urlString: trimmed, headers: headers, filename: filename
-        ) else { return }
-        guard records.first(where: { $0.id == bookId })?.coverImagePath != saved else { return }
-        setCoverImagePath(bookId: bookId, filename: saved)
-    }
+    // MARK: Covers
 
     /// Whether the saved cover `path` names is there to show: one the user picked, or a
     /// download still on disk. A picked cover whose file is gone is not replaced by the
@@ -1786,7 +1197,12 @@ class BookStore: @MainActor ObservableObject, BookProvider {
                     reads.append(covers)
                     continue
                 }
+                #if os(iOS)
                 group.addTask { await self.downloadCover(bookId: covers.id, coverUrl: url, sourceId: sourceId) }
+                #else
+                // A downloaded cover comes from a book source, which the Mac app does not read yet.
+                _ = (url, sourceId)
+                #endif
             }
             // One book file at a time: opening one is memory-heavy, and there is no network to wait on.
             group.addTask { [reads] in
@@ -1871,33 +1287,9 @@ class BookStore: @MainActor ObservableObject, BookProvider {
 
     // MARK: - Custom cover (封面搜索 / 相簿 / 手動網址)
 
-    /// Download a cover the user picked in 書籍資訊 (封面搜索 result or a pasted
-    /// address) and make it this book's cover.
-    ///
-    /// `sourceId` is the book source the cover URL came from — its headers are
-    /// what make hotlink-protected CDN covers load at all, so a cover found in
-    /// source B is downloaded with B's headers, not with the book's own source.
-    /// Returns false when the image could not be fetched or decoded, so the
-    /// caller can tell the user instead of silently keeping the old cover.
-    @discardableResult
-    @MainActor
-    func applyCustomCover(bookId: UUID, coverUrl: String, sourceId: UUID?) async -> Bool {
-        let trimmed = coverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, records.contains(where: { $0.id == bookId }) else { return false }
-
-        let source = sourceId.flatMap { id in BookSourceStore.shared.source(id: id) }
-        let headers = BookCoverLoader.headers(
-            sourceBaseURL: source?.bookSourceUrl,
-            sourceHeaders: await source?.resolvedHeaders() ?? [:]
-        )
-        CoverDecodeService.shared.registerIfNeeded(coverUrl: trimmed, source: source)
-        guard let image = await BookCoverLoader.loadImage(urlString: trimmed, headers: headers) else {
-            AppLogger.network("[Cover] custom cover download failed url=\(trimmed)")
-            return false
-        }
-        return storeCustomCover(bookId: bookId, image: image, customCoverUrl: trimmed)
-    }
-
+    #if os(iOS)
+    // Picking a cover is not on the Mac yet: the decode shares the network cover loader
+    // (Technotes/MacAppPlan-2026-12-14.md).
     /// Make a locally picked image (相簿 / 檔案) this book's cover. Downsampled on
     /// the way in, like every network cover, so a 12MP photo does not become a
     /// full-size decode in each shelf row.
@@ -1914,6 +1306,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
             customCoverUrl: ReadingBook.localCustomCoverMarker
         )
     }
+    #endif
 
     /// Writes the chosen image to the custom-cover directory and points the book
     /// at it.
@@ -1923,7 +1316,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// that filename, so reusing it leaves every already-rendered row showing the
     /// previous image until the app restarts.
     @MainActor
-    private func storeCustomCover(bookId: UUID, image: UIImage, customCoverUrl: String) -> Bool {
+    func storeCustomCover(bookId: UUID, image: PlatformImage, customCoverUrl: String) -> Bool {
         guard let idx = records.firstIndex(where: { $0.id == bookId }),
               let jpeg = image.jpegData(compressionQuality: 0.85) else { return false }
 
@@ -1984,758 +1377,18 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         records[idx].coverImagePath = nil
         if let customPath { removeCoverFile(customPath) }
         saveMetaImmediately()
+        #if os(iOS)
+        // Book sources are not on the Mac yet (Technotes/MacAppPlan-2026-12-14.md).
         downloadCoverIfNeeded(
             bookId: bookId,
             coverUrl: records[idx].coverUrl ?? "",
             sourceId: records[idx].bookSourceId
         )
+        #endif
     }
 
     private func removeCoverFile(_ filename: String) {
         BookCoverFileStore.live.remove(filename: filename)
-    }
-
-    // MARK: Add Browser-Imported Book (no book source; lazy-loads by URL)
-
-    @discardableResult
-    func addWebBrowsedBook(
-        name: String, author: String,
-        sourceURL: String,
-        chapters: [OnlineChapterRef]
-    ) -> ReadingBook {
-        var book = ReadingBook(title: name, author: author, source: sourceURL, contentFilename: "")
-        book.isOnline = true
-        book.contentPipelineKind = .html
-        book.bookSourceId = nil  // nil indicates browser-converted book, independent of book sources
-        book.bookInfoURL = sourceURL
-        book.onlineChapters = chapters.map { chapter in
-            var sanitized = chapter
-            sanitized.title = ReaderHTMLUtilities.displayText(fromHTMLFragment: chapter.title)
-            return sanitized
-        }
-        records.insert(book, at: 0)
-        saveMeta()
-        return book
-    }
-
-    // MARK: Add Module Book (read through a module's `reading` rules)
-
-    /// Through `ModuleBookShelf`, which reads the table of contents first.
-    @discardableResult
-    func addModuleBook(_ moduleBook: ModuleBook, chapters: [OnlineChapterRef], isInBookshelf: Bool) -> ReadingBook {
-        let reference = moduleBook.reference
-        var book = ReadingBook(title: moduleBook.title, author: moduleBook.author.isEmpty ? "未知作者" : moduleBook.author,
-                               source: reference.bookURL, contentFilename: "")
-        book.isOnline = true
-        book.isInBookshelf = isInBookshelf
-        book.contentPipelineKind = moduleBook.contentKind == .comic ? .manga : .html
-        book.module = reference
-        book.bookInfoURL = reference.bookURL
-        book.tocURL = reference.bookURL
-        book.onlineChapters = chapters
-        book.applyChapterSummary(from: chapters)
-        if let coverURL = moduleBook.coverURL, !coverURL.isEmpty { book.coverUrl = coverURL }
-        records.insert(book, at: 0)
-        saveMeta()
-        if let coverURL = book.coverUrl { downloadCoverIfNeeded(bookId: book.id, coverUrl: coverURL, sourceId: nil) }
-        return readingBook(id: book.id) ?? book
-    }
-
-    // MARK: Cached Chapter Marks
-
-    func clearCachedChapter(bookId: UUID, chapterIndex: Int) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }),
-            var chapters = chapterStore.chapters(for: bookId)
-        else { return }
-        if let ci = chapters.firstIndex(where: { $0.index == chapterIndex }) {
-            chapters[ci].cachedFilename = nil
-            records[idx].onlineChapters = chapters
-            saveMeta()
-        }
-    }
-
-    /// Clears all cachedFilename markers for a book without affecting offlineDownloadState.
-    /// Used alongside `clearAllChapterCache` during refresh to reset the book's cache state.
-    func clearAllCachedChapterFilenames(bookId: UUID) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }),
-            var chapters = chapterStore.chapters(for: bookId)
-        else { return }
-        var changed = false
-        for i in chapters.indices where chapters[i].cachedFilename != nil {
-            chapters[i].cachedFilename = nil
-            changed = true
-        }
-        guard changed else { return }
-        records[idx].onlineChapters = chapters
-        saveMeta()
-    }
-
-    // Called from OfflineDownloadManager's actor. Both publications and the cache-clear
-    // notification can synchronously rebuild a mounted reader, including UIKit constraints.
-    @MainActor
-    func clearOnlineDownload(
-        bookId: UUID,
-        offlineChapterStore: any OfflineChapterStoring = OfflineChapterStore()
-    ) async throws {
-        guard let removing = records.first(where: { $0.id == bookId }) else { return }
-        // Every chapter is about to go back to the network for the first time since the
-        // download was made. Doing that against a table of contents the cache has been
-        // replaying unchanged — it is keyed by `(sourceId, url)` and outlives the book — is
-        // what turned 移除下載 into "the whole book fails and only 換源 fixes it".
-        if let sourceId = removing.bookSourceId,
-           let source = BookSourceStore.shared.source(id: sourceId) {
-            BookSourceFetcher.shared.clearTOCAndBookInfoCache(
-                tocUrl: removing.tocURL,
-                bookURL: removing.bookInfoURL,
-                source: source
-            )
-        }
-        try await offlineChapterStore.removeBook(bookId: bookId)
-        // `records` can be mutated while the artifact removal is in flight (imports
-        // insert at 0, deletions remove rows), so the row has to be located again:
-        // an index resolved before the await could now address a different book,
-        // or be past the end of the array.
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        if var chapters = chapterStore.chapters(for: bookId) {
-            for chapterIndex in chapters.indices {
-                chapters[chapterIndex].cachedFilename = nil
-            }
-            records[idx].onlineChapters = chapters
-        }
-        records[idx].offlineDownloadState = .none
-        records[idx].downloadedChapterCount = 0
-        records[idx].offlineDownloadTask = nil
-        DownloadLiveActivityController.refresh(books: books)
-        // The cache was already removed from disk; persist the matching state
-        // now so a quick relaunch cannot resurrect a stale completed download.
-        saveMetaImmediately()
-        // An open reader still holds `.ready` chapter states for the files just deleted, and
-        // nothing else would tell it otherwise: no load state changed and no chapter was
-        // entered, so neither of the reader's mismatch checks runs. Left alone it renders
-        // 資料不一致 over a chapter it could simply refetch.
-        NotificationCenter.default.post(
-            name: .onlineChapterCacheDidClear,
-            object: nil,
-            userInfo: ["bookId": bookId]
-        )
-    }
-
-    // MARK: Update Online Book TOC (called after progressive TOC load completes)
-
-    func updateOnlineChapters(
-        bookId: UUID,
-        chapters: [OnlineChapterRef],
-        runtimeVariables: [String: String]? = nil
-    ) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        records[idx].onlineChapters = chapters
-        if let runtimeVariables, !runtimeVariables.isEmpty {
-            records[idx].runtimeVariables = runtimeVariables
-        }
-        saveMeta()
-    }
-
-    // MARK: Switch Book Source
-
-    /// Switches the book to a new source: fetches new TOC, updates book-source metadata,
-    /// replaces onlineChapters, and clears the chapter cache.
-    /// 設置書籍變量 editor: replaces the book's runtime-variable map (the values
-    /// a source's JS reads back as book variables on subsequent fetches).
-    func updateBookRuntimeVariables(bookId: UUID, variables: [String: String]?) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        let normalized = (variables?.isEmpty ?? true) ? nil : variables
-        records[idx].runtimeVariables = normalized
-        saveMeta()
-    }
-
-    /// Commits a source switch. `preparedTOC` is the table of contents the caller already
-    /// fetched — the reader resolves it up front so it can show progress and stay cancellable,
-    /// and passing it here is what stops the switch from fetching the same TOC a second time
-    /// (Legado hands the toc to `changeTo(source, book, toc)` for the same reason).
-    nonisolated func updateOnlineBookSource(
-        bookId: UUID,
-        origin: BookOrigin,
-        preparedTOC: TOCPackage? = nil,
-        bookSourceFetcher: any BookSourceFetching = LiveBookSourceFetcher(bookSourceFetcher: BookSourceFetcher.shared),
-        offlineChapterStore: any OfflineChapterStoring = OfflineChapterStore()
-    ) async throws {
-        guard let source = BookSourceStore.shared.source(id: origin.sourceId)
-        else {
-            throw NSError(
-                domain: "BookStore", code: -1, userInfo: [NSLocalizedDescriptionKey: "找不到來源配置"])
-        }
-        let tocPackage: TOCPackage
-        if let preparedTOC {
-            tocPackage = preparedTOC
-        } else {
-            tocPackage = try await bookSourceFetcher.fetchTOCPackage(
-                tocUrl: origin.tocUrl, source: source, runtimeVariables: origin.runtimeVariables)
-        }
-        // `fetchTOCPackage` returns an empty package instead of throwing when a source's TOC
-        // rules match nothing, and committing that wipes `onlineChapters`: the book loses its
-        // chapter list, the reader's 刷新 action disappears (it is gated on a non-empty list),
-        // and only a reopen — which re-runs `refreshOnlineBookMetadata` — brings it back.
-        // A switch that cannot produce chapters has failed; leave the old source intact.
-        guard !tocPackage.chapters.isEmpty else {
-            throw NSError(
-                domain: "BookStore", code: -5,
-                userInfo: [NSLocalizedDescriptionKey: localized("此來源配置取不到目錄")])
-        }
-        let oldRefs = await MainActor.run {
-            chapterStore.chapters(for: bookId) ?? []
-        }
-        try await SourcePerfTrace.spanAsync(
-            "changeSource.reconcileOffline", "\(max(oldRefs.count, tocPackage.chapters.count))ch"
-        ) {
-            try await offlineChapterStore.reconcileBook(
-                bookId: bookId,
-                oldRefs: oldRefs,
-                newRefs: tocPackage.chapters,
-                // A confirmed rebinding to a different source: the old source's chapter
-                // bytes are genuinely worthless here, and the user asked for it.
-                disposition: .deleteMismatched
-            )
-        }
-        await MainActor.run {
-            guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-            records[idx].bookSourceId = origin.sourceId
-            records[idx].bookInfoURL = origin.bookUrl
-            records[idx].tocURL = origin.tocUrl
-            records[idx].runtimeVariables = origin.runtimeVariables
-            records[idx].onlineChapters = tocPackage.chapters
-            // A source switch is a user-confirmed metadata transaction. It must
-            // survive leaving the reader or immediate app suspension; the normal
-            // debounce is reserved for high-frequency progress/TOC updates.
-            saveMetaImmediately()
-        }
-        let staleIndices = await Task.detached(priority: .userInitiated) {
-            Self.changedChapterIdentities(oldRefs: oldRefs, newRefs: tocPackage.chapters)
-        }.value
-        await SourcePerfTrace.spanAsync("changeSource.reconcileTask") {
-            await reconcileOfflineTaskMetadata(
-                bookId: bookId,
-                oldRefs: oldRefs,
-                newRefs: tocPackage.chapters,
-                staleIndices: staleIndices
-            )
-        }
-    }
-
-    @discardableResult
-    nonisolated func refreshOnlineBookMetadata(
-        bookId: UUID,
-        forceInfoRefresh: Bool = false,
-        bookSourceFetcher: any BookSourceFetching = LiveBookSourceFetcher(bookSourceFetcher: BookSourceFetcher.shared),
-        offlineChapterStore: any OfflineChapterStoring = OfflineChapterStore(),
-        positionStore: any ReadingPositionStore = JSONFileReadingPositionStore(),
-        moduleReader: ModuleBookReader = .live,
-        onFirstChaptersReady: (@MainActor @Sendable (ReadingBook) -> Void)? = nil
-    ) async throws -> ReadingBook {
-        guard let snapshot = await MainActor.run(body: {
-            records.first(where: { $0.id == bookId }).flatMap { $0.isOnline ? $0 : nil }
-        }) else {
-            throw NSError(
-                domain: "BookStore", code: -2, userInfo: [NSLocalizedDescriptionKey: "找不到線上書籍"])
-        }
-
-        // Snapshot of what the user has already seen, so the final merge can tell
-        // whether this refresh actually brought in newer chapters (drives the
-        // "更新" badge on the bookshelf). Read off the main thread: the list of a
-        // 2000-chapter book is a 2MB file, and the launch refresh walks the whole shelf.
-        // (Detached on purpose — with approachable concurrency an `async` function runs on
-        // its caller's actor, and the launch refresh is called from the main actor.)
-        let (originalChapterCount, originalLatestTitle) = await Task.detached(priority: .utility) { [chapterStore] in
-            let originalChapters = chapterStore.chapters(for: bookId) ?? []
-            return (originalChapters.count, Self.normalizeChapterTitle(originalChapters.last?.title ?? ""))
-        }.value
-
-        // A module's book: online with no source, so before the browser import's return. Its
-        // list is the book's page, read again; the merge is a source book's.
-        if let reference = snapshot.module {
-            let refreshed = try await moduleReader.chapters(of: reference, title: snapshot.title)
-            return try await commitRefreshedChapters(
-                refreshed, snapshot: snapshot, originalChapterCount: originalChapterCount,
-                originalLatestTitle: originalLatestTitle, offlineChapterStore: offlineChapterStore,
-                positionStore: positionStore
-            ) { index, plan in
-                self.commitRefreshedList(
-                    at: index, plan: plan, sourceID: nil, bookURL: reference.bookURL, tocURL: reference.bookURL,
-                    runtimeVariables: nil, infoPackage: nil
-                )
-            }
-        }
-
-        guard let sourceId = snapshot.bookSourceId else {
-            return snapshot
-        }
-        guard let source = await MainActor.run(body: {
-            BookSourceStore.shared.source(id: sourceId)
-        }) else {
-            throw NSError(
-                domain: "BookStore", code: -3, userInfo: [NSLocalizedDescriptionKey: "找不到來源配置"])
-        }
-
-        let bookURL = normalizedOnlineValue(snapshot.bookInfoURL ?? snapshot.source)
-        guard !bookURL.isEmpty else {
-            throw NSError(
-                domain: "BookStore", code: -4, userInfo: [NSLocalizedDescriptionKey: "缺少書籍詳情頁 URL"])
-        }
-
-        var runtimeVariables = snapshot.runtimeVariables
-        var tocURL = normalizedOnlineValue(snapshot.tocURL)
-        var infoPackage: BookInfoPackage?
-
-        if forceInfoRefresh || tocURL.isEmpty {
-            // The shelf already knows this book — hand that over so a detail page that omits a
-            // field leaves the stored value alone. Most sources' `ruleBookInfo.name` is empty
-            // (they rely on the caller keeping the title it already had, as legado's
-            // `analyzeBookInfo` does), and a refresh must never blank a shelved book's title.
-            let knownBook = OnlineBook(
-                name: snapshot.title,
-                author: snapshot.author,
-                intro: "",   // ReadingBook does not store an intro; nothing to preserve here
-                coverUrl: snapshot.coverUrl ?? "",
-                bookUrl: bookURL,
-                tocUrl: normalizedOnlineValue(snapshot.tocURL),
-                wordCount: "",
-                lastChapter: snapshot.onlineChapters?.last?.title ?? "",
-                kind: "",
-                sourceId: sourceId,
-                sourceName: source.bookSourceName,
-                runtimeVariables: runtimeVariables
-            )
-            let fetchedInfo = try await bookSourceFetcher.fetchBookInfoPackage(
-                url: bookURL,
-                source: source,
-                runtimeVariables: runtimeVariables,
-                knownBook: knownBook
-            )
-            infoPackage = fetchedInfo
-            if let fetchedRuntime = fetchedInfo.runtimeVariables, !fetchedRuntime.isEmpty {
-                runtimeVariables = fetchedRuntime
-            }
-            let discoveredTOC = normalizedOnlineValue(fetchedInfo.tocUrl)
-            if !discoveredTOC.isEmpty {
-                tocURL = discoveredTOC
-            }
-        }
-
-        if tocURL.isEmpty {
-            tocURL = bookURL
-        }
-
-        let progressiveTOCURL = tocURL
-        let progressiveRuntimeVariables = runtimeVariables
-        let progressiveInfoPackage = infoPackage
-        // The first page's commit runs on its own; the final merge waits for it so it plans
-        // from the list that commit left (the runtime fetch hands the whole list over as
-        // the first page, so this is every refresh, not only multi-page ones).
-        let firstPageCommit = TaskBox()
-
-        let tocPackage = try await bookSourceFetcher.fetchTOCPackage(
-            tocUrl: tocURL,
-            source: source,
-            runtimeVariables: runtimeVariables,
-            onFirstPageReady: { [weak self] firstChapters in
-                guard let self else { return }
-                firstPageCommit.set(Task.detached(priority: .utility) {
-                    guard OnlineTOCCommitPolicy.decide(
-                        refreshedCount: firstChapters.count
-                    ) == .commit else {
-                        AppLogger.network("⟐ TOC first page came back empty, not committing", context: [
-                            "bookId": bookId.uuidString,
-                        ])
-                        return
-                    }
-                    // Merging and comparing 2000-chapter lists normalizes every title; done
-                    // here, off the main thread, and the record is replaced once below.
-                    let existingChapters = self.chapterStore.chapters(for: bookId) ?? []
-                    let (mergedChapters, moves) = Self.mergeOnlineChapters(
-                        existing: existingChapters,
-                        refreshed: firstChapters,
-                        preservingExistingTail: true
-                    )
-                    // The first page never raises the new-chapter badge or re-pends cached
-                    // chapters; the final merge decides both.
-                    let plan = MergePlan(
-                        existing: existingChapters,
-                        merged: mergedChapters,
-                        chaptersChanged: Self.chapterListChanged(existing: existingChapters, refreshed: firstChapters),
-                        listChanged: mergedChapters != existingChapters,
-                        gainedChapters: false,
-                        staleIndices: [],
-                        // The runtime fetch hands the whole list over as this first page, so
-                        // this commit is usually the one that moves chapters.
-                        moves: moves
-                    )
-                    await MainActor.run {
-                        guard let idx = self.records.firstIndex(where: { $0.id == bookId }) else { return }
-                        let book = self.commitRefreshedList(
-                            at: idx, plan: plan, sourceID: source.id, bookURL: bookURL, tocURL: progressiveTOCURL,
-                            runtimeVariables: progressiveRuntimeVariables, infoPackage: progressiveInfoPackage
-                        )
-                        onFirstChaptersReady?(book)
-                    }
-                    await self.carryReadingPlace(bookId: bookId, moves: moves, positionStore: positionStore)
-                })
-            },
-            // Always hit the network here: this is the "check for new chapters"
-            // path, so the stale cached TOC must be bypassed or serial novels
-            // never pick up newly-published chapters.
-            forceRefresh: true,
-            // A detail page read just now (a stored package carries none) is the TOC's when the
-            // TOC is the book's own page: Legado's refresh reads `tocHtml` too.
-            detailPage: infoPackage?.onlineBook.detailPage,
-            // The list lands in `chapterStore` below; a second copy in the TOC cache doubled
-            // every changed list's bytes (≈690 KB per 2000-chapter list, 3.0.1 (146) 1 GB/day
-            // disk-write report). Nothing opens a shelved book from the TOC cache.
-            writesCache: false
-        )
-        if let fetchedRuntime = tocPackage.runtimeVariables, !fetchedRuntime.isEmpty {
-            runtimeVariables = fetchedRuntime
-        }
-
-        let finalTOCURL = tocURL
-        let finalRuntimeVariables = runtimeVariables
-        let finalInfoPackage = infoPackage
-        await firstPageCommit.value?.value
-        return try await commitRefreshedChapters(
-            tocPackage.chapters, snapshot: snapshot, originalChapterCount: originalChapterCount,
-            originalLatestTitle: originalLatestTitle, offlineChapterStore: offlineChapterStore,
-            positionStore: positionStore
-        ) { index, plan in
-            self.commitRefreshedList(
-                at: index, plan: plan, sourceID: source.id, bookURL: bookURL, tocURL: finalTOCURL,
-                runtimeVariables: finalRuntimeVariables, infoPackage: finalInfoPackage
-            )
-        }
-    }
-
-    /// A refreshed table of contents into the record: planned off the main thread, written
-    /// once by `commit` on the list it was planned from, then reconciled with the offline
-    /// download. Both refreshes, a source's and a module's, end here.
-    nonisolated private func commitRefreshedChapters(
-        _ refreshed: [OnlineChapterRef],
-        snapshot: ReadingBook,
-        originalChapterCount: Int,
-        originalLatestTitle: String,
-        offlineChapterStore: any OfflineChapterStoring,
-        positionStore: any ReadingPositionStore,
-        commit: @escaping @MainActor @Sendable (Int, MergePlan) -> ReadingBook
-    ) async throws -> ReadingBook {
-        let bookId = snapshot.id
-
-        // Returning early here leaves `onlineChapters` — and therefore the reconcile that
-        // reads it — completely untouched. See `OnlineTOCCommitPolicy`.
-        guard OnlineTOCCommitPolicy.decide(
-            refreshedCount: refreshed.count
-        ) == .commit else {
-            AppLogger.network("⟐ TOC refresh came back empty, keeping existing chapters", context: [
-                "bookId": bookId.uuidString,
-                "existing": chapterStore.chapters(for: bookId)?.count ?? 0,
-            ])
-            return snapshot
-        }
-
-        // The merge, the comparison and the stale-chapter scan each normalize every title
-        // of both lists — on a 2000-chapter book that was ~100ms on the main thread per
-        // refreshed book, with the launch refresh walking the whole shelf. All of it runs
-        // here; the main thread only replaces the record, once, and only for a change.
-        // Detached, and through a static helper: with approachable concurrency this function
-        // and any local function of it run on the caller's actor, which for the launch
-        // refresh is the main one.
-        @Sendable func detachedPlan(existing: [OnlineChapterRef]?) async -> MergePlan {
-            await Self.detachedMergePlan(
-                existing: existing, chapterStore: chapterStore, bookId: bookId, refreshed: refreshed,
-                originalChapterCount: originalChapterCount, originalLatestTitle: originalLatestTitle
-            )
-        }
-        enum CommitOutcome {
-            case gone
-            case listMoved([OnlineChapterRef])
-            case committed(ReadingBook, MergePlan)
-        }
-        var prepared = await detachedPlan(existing: nil)
-        // A chapter cached while the plan was being made (a download marks one per chapter)
-        // changes the list under it. The commit only lands on the list it was planned from;
-        // otherwise it is planned again from what is there now — off the main thread, a few
-        // times, before giving in and planning there.
-        var replans = 0
-        var result: (updated: ReadingBook, committed: MergePlan)?
-        while result == nil {
-            let outcome = await MainActor.run { [prepared, replans] () -> CommitOutcome in
-                guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return .gone }
-                let current = chapterStore.chapters(for: bookId) ?? []
-                let plan: MergePlan
-                if current == prepared.existing {
-                    plan = prepared
-                } else if replans < 3 {
-                    return .listMoved(current)
-                } else {
-                    AppLogger.cache("⟐ TOC merge planned on the main thread: the list kept changing underneath", context: [
-                        "bookId": bookId.uuidString,
-                    ])
-                    plan = Self.mergePlan(
-                        existing: current, refreshed: refreshed,
-                        originalChapterCount: originalChapterCount, originalLatestTitle: originalLatestTitle
-                    )
-                }
-                let updated = commit(idx, plan)
-                return .committed(updated, plan)
-            }
-            switch outcome {
-            case .gone:
-                return snapshot
-            case .listMoved(let current):
-                replans += 1
-                prepared = await detachedPlan(existing: current)
-            case .committed(let book, let plan):
-                result = (book, plan)
-            }
-        }
-        guard let result else {
-            return snapshot
-        }
-        let updated = result.updated
-        let committed = result.committed
-        let oldRefs = committed.existing
-        let newRefs = committed.merged
-        let staleIndices = committed.staleIndices
-        await carryReadingPlace(bookId: bookId, moves: committed.moves, positionStore: positionStore)
-
-        do {
-            try await offlineChapterStore.reconcileBook(
-                bookId: bookId,
-                oldRefs: oldRefs,
-                newRefs: newRefs,
-                // A refresh asks about chapter *lists*; it is never a request to discard
-                // chapter *bytes*. `reconcileOfflineTaskMetadata` below still nulls
-                // `cachedFilename` and re-pends every mismatched index, so those chapters
-                // are refetched on demand — the files just stop being deleted behind the
-                // user's back.
-                disposition: .preserveContent
-            )
-        } catch {
-            await reconcileOfflineTaskMetadata(
-                bookId: bookId,
-                oldRefs: oldRefs,
-                newRefs: newRefs,
-                staleIndices: staleIndices
-            )
-            throw error
-        }
-        await reconcileOfflineTaskMetadata(
-            bookId: bookId,
-            oldRefs: oldRefs,
-            newRefs: newRefs,
-            staleIndices: staleIndices
-        )
-
-        return updated
-    }
-
-    /// Writes a planned refresh into the record at `index`: one assignment, and only for a
-    /// change, because every assignment publishes the store to every view on it.
-    @MainActor
-    private func commitRefreshedList(
-        at index: Int,
-        plan: MergePlan,
-        sourceID: UUID?,
-        bookURL: String,
-        tocURL: String,
-        runtimeVariables: [String: String]?,
-        infoPackage: BookInfoPackage?
-    ) -> ReadingBook {
-        var updated = records[index]
-        let tocChanged = normalizedOnlineValue(updated.tocURL) != tocURL
-        let runtimeChanged = (updated.runtimeVariables ?? [:]) != (runtimeVariables ?? [:])
-
-        updated.bookSourceId = sourceID
-        updated.bookInfoURL = bookURL
-        updated.tocURL = tocURL
-        updated.runtimeVariables = runtimeVariables
-        updated.onlineChapters = plan.merged
-        // In the same record write as the list, so no save ever pairs the new list with
-        // bookmarks that still name the old indices.
-        if !plan.moves.isEmpty {
-            ChapterRenumbering(bookId: updated.id, moves: plan.moves).applyToRecordPlaces(&updated)
-        }
-
-        if let infoPackage {
-            let resolvedName = normalizedOnlineValue(infoPackage.name)
-            let resolvedAuthor = normalizedOnlineValue(infoPackage.author)
-            // Unified library 1d: a title or author the reader locked stays; the chapters, TOC
-            // and runtime variables of this refresh still land. Both commits of a refresh (the
-            // first page and the final list) come through here.
-            if !resolvedName.isEmpty, resolvedName != updated.title {
-                if workDecisions.isLocked(.title, anchor: .copy(updated.id)) {
-                    AppLogger.cache("⟐ locked title kept", context: ["copy": updated.id.uuidString, "path": "onlineRefresh"])
-                } else {
-                    updated.title = resolvedName
-                }
-            }
-            if !resolvedAuthor.isEmpty, resolvedAuthor != updated.author {
-                if workDecisions.isLocked(.authors, anchor: .copy(updated.id)) {
-                    AppLogger.cache("⟐ locked author kept", context: ["copy": updated.id.uuidString, "path": "onlineRefresh"])
-                } else {
-                    updated.author = resolvedAuthor
-                }
-            }
-        }
-        if plan.gainedChapters {
-            updated.hasNewChapterUpdate = true
-        }
-
-        let titleChanged = updated.title != records[index].title
-        let authorChanged = updated.author != records[index].author
-        let sourceChanged = updated.bookSourceId != records[index].bookSourceId
-            || updated.bookInfoURL != records[index].bookInfoURL
-        let badgeChanged = updated.hasNewChapterUpdate != records[index].hasNewChapterUpdate
-
-        if runtimeChanged || plan.chaptersChanged || plan.listChanged || tocChanged
-            || titleChanged || authorChanged || sourceChanged || badgeChanged {
-            records[index] = updated
-        }
-        if runtimeChanged || plan.chaptersChanged || tocChanged || titleChanged || authorChanged || plan.gainedChapters {
-            saveMeta()
-        }
-        return readingBook(id: updated.id) ?? records[index]
-    }
-
-    /// The text readers' place lives in the position store, not on the record
-    /// (`ReadingChapterPlace`), so it moves here, after the list it is read against has landed.
-    /// An open reader holds its own place against the list it opened with; it answers
-    /// `chapterRenumberings` by moving that place the same way and reloading.
-    nonisolated private func carryReadingPlace(
-        bookId: UUID, moves: [Int: Int], positionStore: any ReadingPositionStore
-    ) async {
-        guard !moves.isEmpty else { return }
-        let renumbering = ChapterRenumbering(bookId: bookId, moves: moves)
-        let key = bookId.uuidString
-        let stored = await positionStore.load(for: key)
-        if let stored, moves[stored.spineIndex] != nil {
-            await positionStore.save(renumbering.position(for: stored), for: key)
-        }
-        AppLogger.cache("⟐ TOC refresh moved chapters", context: [
-            "bookId": key,
-            "moved": moves.count,
-            "storedSpine": stored?.spineIndex ?? -1,
-            "carriedTo": stored.map { renumbering.position(for: $0).spineIndex } ?? -1,
-        ])
-        await MainActor.run { chapterRenumberings.send(renumbering) }
-    }
-
-    private struct MergePlan {
-        let existing: [OnlineChapterRef]
-        let merged: [OnlineChapterRef]
-        let chaptersChanged: Bool
-        let listChanged: Bool
-        let gainedChapters: Bool
-        let staleIndices: Set<Int>
-        /// `mergeOnlineChapters`' old index → new index of every chapter that moved.
-        let moves: [Int: Int]
-    }
-
-    /// Everything a table-of-contents refresh decides from the two lists. Normalizes every
-    /// title of both several times over; call it off the main thread.
-    /// `mergePlan` on a detached utility task, with the stored list read there too.
-    nonisolated private static func detachedMergePlan(
-        existing: [OnlineChapterRef]?, chapterStore: BookChapterStore, bookId: UUID, refreshed: [OnlineChapterRef],
-        originalChapterCount: Int, originalLatestTitle: String
-    ) async -> MergePlan {
-        await Task.detached(priority: .utility) {
-            mergePlan(
-                existing: existing ?? chapterStore.chapters(for: bookId) ?? [], refreshed: refreshed,
-                originalChapterCount: originalChapterCount, originalLatestTitle: originalLatestTitle
-            )
-        }.value
-    }
-
-    nonisolated private static func mergePlan(
-        existing: [OnlineChapterRef],
-        refreshed: [OnlineChapterRef],
-        originalChapterCount: Int,
-        originalLatestTitle: String
-    ) -> MergePlan {
-        let (merged, moves) = mergeOnlineChapters(existing: existing, refreshed: refreshed)
-        // Surface newly-arrived chapters on the bookshelf. Only flag when the
-        // book already had chapters (avoids marking a first-time population)
-        // and the latest chapter moved on — more chapters, or a new tail title.
-        let gained = originalChapterCount > 0
-            && (merged.count > originalChapterCount
-                || normalizeChapterTitle(merged.last?.title ?? "") != originalLatestTitle)
-        return MergePlan(
-            existing: existing,
-            merged: merged,
-            chaptersChanged: chapterListChanged(existing: existing, refreshed: refreshed),
-            listChanged: merged != existing,
-            gainedChapters: gained,
-            staleIndices: changedChapterIdentities(oldRefs: existing, newRefs: merged),
-            moves: moves
-        )
-    }
-
-    /// Indices present in both lists whose chapter is no longer the same one (different
-    /// URL or title), so a cached file under that index belongs to another chapter.
-    /// Normalizes every title of both lists; call it off the main thread.
-    nonisolated private static func changedChapterIdentities(
-        oldRefs: [OnlineChapterRef],
-        newRefs: [OnlineChapterRef]
-    ) -> Set<Int> {
-        var changed: Set<Int> = []
-        for index in 0..<min(oldRefs.count, newRefs.count) {
-            let sameURL = normalizedOnlineValue(oldRefs[index].url)
-                == normalizedOnlineValue(newRefs[index].url)
-            let sameTitle = normalizeChapterTitle(oldRefs[index].title)
-                == normalizeChapterTitle(newRefs[index].title)
-            if !sameURL || !sameTitle {
-                changed.insert(index)
-            }
-        }
-        return changed
-    }
-
-    /// - Parameter staleIndices: `changedChapterIdentities(oldRefs:newRefs:)`, computed off
-    ///   the main thread; this runs on it and only walks the list.
-    @MainActor
-    private func reconcileOfflineTaskMetadata(
-        bookId: UUID,
-        oldRefs: [OnlineChapterRef],
-        newRefs: [OnlineChapterRef],
-        staleIndices: Set<Int>
-    ) {
-        guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        var invalidatedIndices: Set<Int> = []
-        if var chapters = chapterStore.chapters(for: bookId) {
-            var listChanged = false
-            for index in chapters.indices {
-                let inBothLists = oldRefs.indices.contains(index) && newRefs.indices.contains(index)
-                let stale = !inBothLists || staleIndices.contains(index)
-                if stale, oldRefs.indices.contains(index) {
-                    invalidatedIndices.insert(index)
-                }
-                if stale, chapters[index].cachedFilename != nil {
-                    chapters[index].cachedFilename = nil
-                    listChanged = true
-                }
-            }
-            if listChanged {
-                records[idx].onlineChapters = chapters
-            }
-        }
-        if var task = records[idx].offlineDownloadTask?.clamped(to: newRefs.count) {
-            for index in invalidatedIndices where task.requestedIndices.contains(index) {
-                task.markPending(index)
-            }
-            replaceOfflineDownloadTask(bookId: bookId, task: task, isRunning: false)
-        } else if records[idx].offlineDownloadTask != nil {
-            records[idx].offlineDownloadTask = nil
-            records[idx].offlineDownloadState = .none
-            records[idx].downloadedChapterCount = 0
-            saveMetaImmediately()
-        } else {
-            saveMeta()
-        }
     }
 
     // MARK: Private Methods
@@ -2760,7 +1413,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
 
     /// Book content files stay in Documents: they are the user's own files, and being
     /// visible in the Files app is the point.
-    nonisolated private func documentsURL(for filename: String) -> URL {
+    nonisolated func documentsURL(for filename: String) -> URL {
         StorageLocations.bookFile(filename)
     }
 
@@ -2796,7 +1449,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// second never persisted a single one, so an app kill lost the whole run.
     private static let metadataSaveMaximumDelay: TimeInterval = 10
 
-    private func saveMeta() {
+    func saveMeta() {
         saveWorkItem?.cancel()
         saveGeneration += 1
         let generation = saveGeneration
@@ -2822,171 +1475,14 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    /// Immutable input and encoded output share the same local revision. The worker
-    /// never reads the store or writes files, so a late result cannot overwrite a
-    /// newer progress save, import, deletion, or another sync application.
-    struct SyncSnapshot {
-        fileprivate let records: [ReadingBook]
-        fileprivate let revision: UInt64
-    }
-
-    struct EncodedSyncSnapshot {
-        fileprivate let snapshot: SyncSnapshot
-        fileprivate let shelfData: Data
-        fileprivate let readingData: Data
-    }
-
-    nonisolated private static let syncEncodingQueue = DispatchQueue(
-        label: "com.yuedu.library.sync-metadata", qos: .utility
-    )
-
-    @MainActor
-    func snapshotForSync(_ syncedRecords: [ReadingBook], expectedMutationRevision: UInt64? = nil) -> SyncSnapshot? {
-        if let expectedMutationRevision, expectedMutationRevision != mutationRevision { return nil }
-        // The table of contents is this device's own: `chapterStore` keeps it, and the
-        // record's summary is derived from it. A synced copy carries none, except one a build
-        // before the store uploaded — an older list, taken only by a device that has none.
-        let localRecords = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        // A version whose shelf book the merge no longer has — deleted on a build from before
-        // versions synced, which leaves them behind — is a shelf book again: nothing would list
-        // it otherwise.
-        let shelfIDs = Set(syncedRecords.filter { $0.versionOf == nil }.map(\.id))
-        let shelf = syncedRecords.map { book in
-            // What each device keeps for itself stays this device's: a merged copy carries none,
-            // or, from a build before 2026-11-05, the other device's (`withDeviceLocalState`). A
-            // book new here takes what arrived, which from a current build is that state reset.
-            var merged = book.withoutTableOfContents()
-            if let local = localRecords[book.id] { merged = merged.withDeviceLocalState(of: local) }
-            if let shelfID = merged.versionOf, !shelfIDs.contains(shelfID) { merged.versionOf = nil }
-            merged.isInBookshelf = merged.versionOf == nil
-            // A module's book whose record came back from a build before `module` existed:
-            // that build kept every field it knew and dropped this one, and without it the
-            // book reads as a browser import. Only an online book with no source of its own
-            // takes it back, as nothing else could have been that book. Delete once no build
-            // from before module ecosystem M5b (2026-10) syncs.
-            if merged.module == nil, merged.isOnline, merged.bookSourceId == nil,
-               let local = localRecords[book.id]?.module {
-                merged.module = local
-            }
-            // A video whose record came back from a build before `.video` existed: that build
-            // decodes the unknown kind by inference (online → `.html`) and, once the book changes
-            // there, uploads it so. A type-4 source's book is a video on every build that knows
-            // the kind, so only that pair is taken back. Delete once no build from before video
-            // sources (2026-11) syncs.
-            if merged.isOnline, merged.contentPipelineKind == .html,
-               let sourceID = merged.bookSourceId,
-               BookSourceStore.shared.source(id: sourceID)?.bookSourceType == 4 {
-                merged.contentPipelineKind = .video
-            }
-            if let incoming = book.onlineChapters, !incoming.isEmpty, !chapterStore.hasList(for: book.id) {
-                merged.onlineChapters = incoming
-                merged.applyChapterSummary(from: incoming)
-            } else {
-                merged.totalChapterNum = localRecords[book.id]?.totalChapterNum
-                merged.latestChapterTitle = localRecords[book.id]?.latestChapterTitle
-            }
-            return merged
-        }.sorted { lhs, rhs in
-            (lhs.lastOpenedDate ?? lhs.addedDate) > (rhs.lastOpenedDate ?? rhs.addedDate)
-        }
-        // The copies only read stay as they are; a version is the merge's like a shelf book, so
-        // one deleted on another device goes here too.
-        let ids = Set(shelf.map(\.id))
-        return SyncSnapshot(records: shelf + records.filter { !$0.isInBookshelf && $0.versionOf == nil && !ids.contains($0.id) },
-                            revision: mutationRevision)
-    }
-
-    nonisolated static func encodeSyncSnapshot(_ snapshot: SyncSnapshot) async throws -> EncodedSyncSnapshot {
-        try await withCheckedThrowingContinuation { continuation in
-            syncEncodingQueue.async {
-                dispatchPrecondition(condition: .notOnQueue(.main))
-                do {
-                    let result = try SourcePerfTrace.span("sync.encode.books", "count=\(snapshot.records.count) main=false") {
-                        try encodeSyncSnapshotData(snapshot)
-                    }
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    nonisolated private static func encodeSyncSnapshotData(_ snapshot: SyncSnapshot) throws -> EncodedSyncSnapshot {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return try EncodedSyncSnapshot(snapshot: snapshot,
-            shelfData: encoder.encode(snapshot.records.filter(\.isInBookshelf)),
-            readingData: encoder.encode(snapshot.records.filter { !$0.isInBookshelf }))
-    }
-
-    /// Applies a merge encoded off the main thread and queues its write without waiting for
-    /// it. Waiting put the main thread behind every write already queued — the scene's own
-    /// flush is queued on the same trip — with the changed tables of contents flushed first:
-    /// in the field `library.chapters.write 178ms bytes=20183991 main=true` inside
-    /// `sync.apply.books`, during the iCloud sync a trip to the background starts (3.0.0
-    /// (129), iPhone 11), while the 10 s scene-update watchdog was counting. Readers of the
-    /// files wait for the queue (`queuedWritesLanded`, a store opening them).
-    @discardableResult
-    @MainActor
-    func applySyncSnapshot(_ prepared: EncodedSyncSnapshot) -> Bool {
-        applySyncSnapshot(prepared, inBackground: true)
-    }
-
-    @MainActor
-    private func applySyncSnapshot(_ prepared: EncodedSyncSnapshot, inBackground: Bool) -> Bool {
-        guard prepared.snapshot.revision == mutationRevision else { return false }
-        replaceRecords(prepared.snapshot.records)
-        cancelPendingMetadataSave()
-        let bookIDs = Set(records.map(\.id))
-        if recordsLoadedCompletely {
-            chapterStore.removeChapters(notIn: bookIDs)
-            importedMetadata.remove(notIn: bookIDs)
-            // Outside this guard it dropped the settings of every book only read whenever the
-            // reading records had not loaded (feedback #74).
-            readerSettings.removeSettings(notIn: bookIDs)
-        }
-        persistMetadata(prepared.shelfData, readingData: prepared.readingData, inBackground: inBackground)
-        return true
-    }
-
     /// Every book this device holds a record of, on the shelf or only read.
     var recordIDs: Set<UUID> { Set(records.map(\.id)) }
 
-    /// Books added on devices still on a build from before the iCloud sync split
-    /// (2026-10-05), taken onto the shelf under the id they carry, so a book is one book
-    /// when those devices update. Only ids with no record here: a book this device holds,
-    /// on the shelf or only read, stays as it is.
-    ///
-    /// - Returns: how many were taken.
-    @discardableResult
-    @MainActor
-    func adoptBooksAddedByOlderBuilds(_ books: [ReadingBook]) -> Int {
-        var known = recordIDs
-        let adopted = books.compactMap { book -> ReadingBook? in
-            guard known.insert(book.id).inserted else { return nil }
-            var shelved = book
-            shelved.isInBookshelf = true
-            return shelved
-        }
-        guard !adopted.isEmpty else { return 0 }
-        records = adopted + records
-        saveMeta()
-        return adopted.count
-    }
+    /// A debounced save is waiting to run. For tests: what a call scheduled, without waiting
+    /// out the debounce.
+    var hasPendingMetadataSave: Bool { saveWorkItem != nil }
 
-    /// Writes on the calling (main) thread, behind every write already queued, so the files
-    /// hold the merge when it returns. Only tests seed shelves with it: both cloud syncs use
-    /// snapshot → worker encoding → revision-checked application (`applySyncSnapshot`).
-    @discardableResult
-    @MainActor
-    func replaceBooksFromSync(_ syncedBooks: [ReadingBook], expectedMutationRevision: UInt64? = nil) -> Bool {
-        guard let snapshot = snapshotForSync(syncedBooks, expectedMutationRevision: expectedMutationRevision),
-              let prepared = try? Self.encodeSyncSnapshotData(snapshot) else { return false }
-        return applySyncSnapshot(prepared, inBackground: false)
-    }
-
-    private func cancelPendingMetadataSave() {
+    func cancelPendingMetadataSave() {
         saveWorkItem?.cancel()
         saveGeneration += 1
         saveWorkItem = nil
@@ -3001,7 +1497,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// seconds — on the way into the background long enough for the 10 s scene-update
     /// watchdog to kill the app ("聽書息屏秒崩"; MetricKit `scene-update watchdog`, 169 users
     /// in 30 days up to build 2.0.7 (127)).
-    private func saveMetaImmediately() {
+    func saveMetaImmediately() {
         cancelPendingMetadataSave()
         persistMetadataIfChanged(inBackground: true)
         // After the write is queued: the hold covers what is queued when it is taken, and
@@ -3014,7 +1510,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// the pending write, and a book added to the shelf just before was gone.
     /// Never waits: the write runs on `persistQueue` under a background task.
     func flushPendingMetadataSave() {
-        guard saveWorkItem != nil else {
+        guard saveWorkItem != nil || !positionsAwaitingWrite.isEmpty else {
             // A background write already in flight finishes before the app is suspended.
             holdAppUntilQueuedWritesLand()
             return
@@ -3045,6 +1541,8 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         }
     }
 
+    #if os(iOS)
+    // TXT books are not on the Mac yet (Technotes/MacAppPlan-2026-12-14.md).
     /// Reindexing changes the meaning of chapter numbers. Publish bookmark changes
     /// only after their full metadata snapshot is durably written, and reject edits
     /// made while the migration was measuring source/rendered correspondence.
@@ -3104,6 +1602,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         if isShelf { markMetadataPersisted(data, records: output, queueKnows: true); syncWidgetData() }
         else { notePersistedReadingData(data, queueKnows: true) }
     }
+    #endif
 
     private func persistPositionUpdateIfNeeded(
         bookId: UUID,
@@ -3111,6 +1610,9 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         force: Bool
     ) {
         guard shouldPersistPositionUpdate(bookId: bookId, updatedBook: updatedBook, force: force) else {
+            if PersistedPositionSnapshot(book: updatedBook) != lastPersistedPositionSnapshots[bookId] {
+                positionsAwaitingWrite.insert(bookId)
+            }
             return
         }
         if force {
@@ -3135,13 +1637,12 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         if abs(snapshot.currentPosition - persisted.currentPosition) >= Self.minimumProgressDeltaForMetadataWrite {
             return true
         }
-        // A page turned inside one chapter moves only `mangaPage`: an online comic's
-        // progress is counted by chapter, so `currentPosition` stays put. Left to the
-        // 60-second ceiling, the pages read in the first minute after opening (which
-        // writes the shelf) were never written, and an app killed then reopened the
-        // comic where it was opened (FB-183). `saveMeta`'s debounce still bounds the writes.
-        if snapshot.mangaChapterIndex != persisted.mangaChapterIndex
-            || snapshot.mangaPage != persisted.mangaPage {
+        // A page turned inside one chapter moves only `mangaPage` (an online comic's progress
+        // is counted by chapter) and is left to the 60-second ceiling: writing the whole shelf
+        // for every page read cost a 1.5 MB shelf about a gigabyte a day (MetricKit disk
+        // writes in `writeMetadata`). It waits in `positionsAwaitingWrite`, which leaving the
+        // foreground writes, so the app killed from the switcher still reopens on it (FB-183).
+        if snapshot.mangaChapterIndex != persisted.mangaChapterIndex {
             return true
         }
         if snapshot.audioChapterIndex != persisted.audioChapterIndex {
@@ -3214,6 +1715,8 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     }
 
     private func persistMetadataIfChanged(inBackground: Bool) {
+        // The write takes every record as it is now, positions included.
+        positionsAwaitingWrite.removeAll()
         persist(
             MetadataWriteInput(
                 payload: .records(shelf: books, reading: records.filter { !$0.isInBookshelf }),
@@ -3225,7 +1728,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         )
     }
 
-    private func persistMetadata(_ data: Data, readingData: Data, inBackground: Bool) {
+    func persistMetadata(_ data: Data, readingData: Data, inBackground: Bool) {
         persist(
             MetadataWriteInput(
                 payload: .encoded(shelf: data, reading: readingData),
@@ -3446,71 +1949,13 @@ class BookStore: @MainActor ObservableObject, BookProvider {
             importedMetadata.remove(notIn: bookIDs)
         }
         if didRepair || chapterStore.hasUnwrittenChanges { saveMetaImmediately() }
+        #if os(iOS)
+        // The metadata filler and TXT books are not on the Mac yet
+        // (Technotes/MacAppPlan-2026-12-14.md).
         // Phase 3a-2: the covers the filler gave copies with none, for the shelf.
         Task { @MainActor [weak self] in await self?.refreshFilledCovers() }
         Task { @MainActor [weak self] in await self?.rereadTXTHeaders() }
-    }
-
-    /// TXT copies imported before `TXTMetadataProbe` read the header's credit line, 文案 and
-    /// 标签 (2026-10-17) have their file's header read again, once: an author is written only
-    /// over the 未知作者 placeholder (one the reader typed stays), and 文案／标签 go beside the
-    /// copy as an import's do. A copy still 未知作者 is read at every launch (its first 128 KB).
-    /// The main actor only hands over the shelf (a copy-on-write copy) and, when a header
-    /// named an author, writes it back; the filtering, the files and the sidecars stay off
-    /// it (a 5000-book shelf's filter costs ~5 ms, too much for launch).
-    nonisolated func rereadTXTHeaders() async {
-        let placeholder = "未知作者"
-        let done = Set(UserDefaults.standard.stringArray(forKey: Self.txtHeadersReadKey) ?? [])
-        let shelf = await MainActor.run { records }
-        let candidates = shelf.filter {
-            $0.source == "local" && $0.resolvedPipelineKind == .txt
-                && ($0.author == placeholder || !done.contains($0.id.uuidString))
-        }.map { (book: $0, url: documentsURL(for: $0.contentFilename)) }
-        guard !candidates.isEmpty else { return }
-        let read = await Task.detached(priority: .utility) { () -> [UUID: TXTBookMetadata] in
-            var found: [UUID: TXTBookMetadata] = [:]
-            for candidate in candidates {
-                do {
-                    found[candidate.book.id] = try TXTMetadataProbe.probe(url: candidate.url, fallbackTitle: candidate.book.title)
-                } catch {
-                    AppLogger.error("TXT header could not be read again", context: [
-                        "book": candidate.book.id.uuidString, "error": "\(error)",
-                    ], level: .warning)
-                }
-            }
-            return found
-        }.value
-        let authors = read.compactMapValues(\.author)
-        // Written against the shelf as it is now, not the copy read before the files were.
-        let named = authors.isEmpty ? 0 : await MainActor.run { () -> Int in
-            var updated = records
-            var named = 0
-            for index in updated.indices {
-                guard updated[index].author == placeholder, let author = authors[updated[index].id] else { continue }
-                updated[index].author = author
-                named += 1
-            }
-            if named > 0 {
-                records = updated
-                saveMeta()
-            }
-            return named
-        }
-        for candidate in candidates where !done.contains(candidate.book.id.uuidString) {
-            guard let header = read[candidate.book.id] else { continue }
-            var book = candidate.book
-            if book.author == placeholder, let author = header.author { book.author = author }
-            guard let captured = ImportedMetadataCapture.txt(copy: book, metadata: header) else { continue }
-            // Only what the sidecar has none of: a value filled or typed since stays.
-            let existing = Set(importedMetadata.read(copyID: book.id)?.values.map(\.field) ?? [])
-            let fresh = captured.values.filter { !existing.contains($0.field) }
-            if !fresh.isEmpty {
-                importedMetadata.write(ImportedMetadata(copyID: captured.copyID, sourceItem: captured.sourceItem,
-                                                        identifiers: [], values: fresh))
-            }
-        }
-        UserDefaults.standard.set(Array(done.union(read.keys.map(\.uuidString))), forKey: Self.txtHeadersReadKey)
-        AppLogger.info("TXT headers read again: \(read.count) book(s), \(named) named their author")
+        #endif
     }
 
     nonisolated static let txtHeadersReadKey = "yd_txt_headers_read"
@@ -3704,7 +2149,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
             var bookChanged = false
             for j in chapters.indices {
                 let original = chapters[j].url
-                let sanitized = RuleEngine.sanitizeExtractedURL(original)
+                let sanitized = OnlineChapterRef.sanitizeExtractedURL(original)
                 if sanitized != original {
                     chapters[j].url = sanitized
                     bookChanged = true
@@ -3716,160 +2161,9 @@ class BookStore: @MainActor ObservableObject, BookProvider {
             return sanitized
         }
     }
-
-    nonisolated private static func normalizedOnlineValue(_ value: String?) -> String {
-        value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    }
-
-    nonisolated private func normalizedOnlineValue(_ value: String?) -> String {
-        Self.normalizedOnlineValue(value)
-    }
-
-    /// - Parameter preservingExistingTail: keep chapters the refreshed list does not reach.
-    ///   Required for the progressive `onFirstPageReady` commit, which carries **only the
-    ///   first page** of the table of contents: replacing a 3000-chapter list with those 50
-    ///   truncates the book, and any `saveMetaImmediately()` racing that window — every
-    ///   completed download chapter issues one — persists the truncation. A later reconcile
-    ///   then reads the short list as "these chapters are gone". The final commit passes
-    ///   false, because by then the refreshed list is the whole thing and a genuine deletion
-    ///   upstream should be reflected.
-    ///
-    /// A stored chapter is the same chapter in the refreshed list when it has the same URL, or
-    /// — for a site that moved its chapter URLs — when it sits at the same index under the same
-    /// title. Until 2026-10-27 it was matched by index alone, so a source that inserted one
-    /// entry ahead of the reader (a 作品相关 notice, a new 卷 header) handed every later
-    /// chapter its predecessor's identity while the reading place and bookmarks stayed on the
-    /// old index: the book reopened one chapter back (feedback #95).
-    /// - Returns: the merged list, and `moves`: old index → new index of every matched chapter
-    ///   whose index changed (`ChapterRenumbering`).
-    nonisolated private static func mergeOnlineChapters(
-        existing: [OnlineChapterRef],
-        refreshed: [OnlineChapterRef],
-        preservingExistingTail: Bool = false
-    ) -> (chapters: [OnlineChapterRef], moves: [Int: Int]) {
-        // Sources repeat URLs and 卷 headers have none, so a URL names a queue of stored
-        // chapters, each claimed at most once: no two refreshed chapters share an `id`.
-        var existingByURL: [String: [OnlineChapterRef]] = [:]
-        for chapter in existing {
-            let url = normalizedOnlineValue(chapter.url)
-            guard !url.isEmpty else { continue }
-            existingByURL[url, default: []].append(chapter)
-        }
-        let existingByIndex = Dictionary(existing.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
-        var claimed: Set<Int> = []
-        var matches: [OnlineChapterRef?] = Array(repeating: nil, count: refreshed.count)
-        for (position, chapter) in refreshed.enumerated() {
-            let url = normalizedOnlineValue(chapter.url)
-            guard !url.isEmpty, let candidates = existingByURL[url] else { continue }
-            // A repeated URL is claimed in list order, so its chapters keep their order.
-            if let match = candidates.first(where: { !claimed.contains($0.index) }) {
-                claimed.insert(match.index)
-                matches[position] = match
-            }
-        }
-        for (position, chapter) in refreshed.enumerated() where matches[position] == nil {
-            guard let current = existingByIndex[chapter.index], !claimed.contains(current.index),
-                  normalizeChapterTitle(current.title) == normalizeChapterTitle(chapter.title) else { continue }
-            claimed.insert(current.index)
-            matches[position] = current
-        }
-
-        var moves: [Int: Int] = [:]
-        var merged = refreshed.enumerated().map { position, chapter in
-            var merged = chapter
-            guard let current = matches[position] else {
-                return merged
-            }
-            // A parser gives every ref a fresh `id`, and the synthesized `==` compares it:
-            // without carrying the stored one over, an unchanged list never compared equal,
-            // so every launch refresh replaced every record and rewrote every list on disk.
-            merged.id = current.id
-            if current.index != chapter.index {
-                moves[current.index] = chapter.index
-            } else if normalizedOnlineValue(current.url) == normalizedOnlineValue(chapter.url) {
-                // Cached files are named by index (`OfflineChapterStore`), so they stay with
-                // the index: a moved chapter is fetched again under its new one.
-                merged.cachedFilename = current.cachedFilename
-            }
-            if (merged.runtimeVariables == nil || merged.runtimeVariables?.isEmpty == true),
-                let currentRuntime = current.runtimeVariables,
-                !currentRuntime.isEmpty
-            {
-                merged.runtimeVariables = currentRuntime
-            }
-            return merged
-        }
-        if preservingExistingTail, existing.count > merged.count {
-            merged.append(contentsOf: existing[merged.count...])
-        }
-        return (merged, moves)
-    }
-
-    nonisolated private static func chapterListChanged(
-        existing: [OnlineChapterRef],
-        refreshed: [OnlineChapterRef]
-    ) -> Bool {
-        guard existing.count == refreshed.count else { return true }
-        for (left, right) in zip(existing, refreshed) {
-            if left.index != right.index { return true }
-            if normalizedOnlineValue(left.url) != normalizedOnlineValue(right.url) { return true }
-            if normalizeChapterTitle(left.title) != normalizeChapterTitle(right.title) { return true }
-        }
-        return false
-    }
-
-    nonisolated private static func normalizeChapterTitle(_ title: String) -> String {
-        ReaderHTMLUtilities.compactTitle(title)
-    }
-}
-
-/// A task handle set from one thread and awaited from another.
-private final class TaskBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: Task<Void, Never>?
-    func set(_ task: Task<Void, Never>) { lock.lock(); self.task = task; lock.unlock() }
-    var value: Task<Void, Never>? { lock.lock(); defer { lock.unlock() }; return task }
 }
 
 // MARK: - 快取管理's covers
-
-extension BookStore: SavedCoverOwner {
-    /// Every cover a book shows or keeps for 重設封面 that is not its own download: an
-    /// imported book's artwork came out of its file, and a remote-library copy's address
-    /// needs its catalog's session. Nil until every record has loaded.
-    func irreplaceableCoverFilenames() -> Set<String>? {
-        guard recordsLoadedCompletely else { return nil }
-        var kept = Set<String>()
-        for book in records where !book.downloadsItsCover {
-            for name in [book.coverImagePath, book.originalCoverImagePath] {
-                if let name, !name.isEmpty { kept.insert(name) }
-            }
-        }
-        return kept
-    }
-
-    func downloadedCoversRemoved() {
-        Task { await restoreMissingCovers() }
-    }
-}
-
-extension BookStore: CacheRetentionOwner {
-    /// Kept: every book on the shelf with an offline download (done, running, paused, failed
-    /// partway: the user asked for it), and every book open in a reader, shelf or not.
-    func cacheRetention() -> CacheRetention? {
-        guard recordsLoadedCompletely else { return nil }
-        var kept = Set<UUID>()
-        var lastOpened: [UUID: Date] = [:]
-        for book in records {
-            if let opened = book.lastOpenedDate { lastOpened[book.id] = opened }
-            if book.isInBookshelf, book.offlineDownloadState != .none || book.offlineDownloadTask != nil {
-                kept.insert(book.id)
-            }
-        }
-        kept.formUnion(ReadingResourceUsage.shared.booksInUse)
-        return CacheRetention(keptBooks: kept, lastOpened: lastOpened)
-    }
-}
 
 extension ReadingBook {
     /// The cover this book shows is downloaded from its own `coverUrl`

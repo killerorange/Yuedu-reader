@@ -69,10 +69,16 @@ final class ReaderNavigator: ObservableObject {
     private let positionStore: (any ReadingPositionStore)?
     private let bookId: String
     private var saveTask: Task<Void, Never>?
+    /// How the reader came to what is not saved yet: the next save says so, whichever
+    /// position it carries by then. A choice outlasts the pages settled after it.
+    private var unsavedArrival = ReadingPositionArrival.resting
     private let debounceInterval: UInt64 = 300_000_000
 
     // In-flight transition tracking
     private(set) var externalTargetPosition: CoreTextReadingPosition?
+    /// The offset space every place saved for this book is stamped with
+    /// (`ReadingBook.currentOffsetSpace`), set once the reader knows how the book is laid out.
+    var offsetSpace: Int?
     private(set) var inFlightToken: TransitionToken?
     private var pendingTarget: CoreTextReadingPosition?
 
@@ -256,7 +262,9 @@ final class ReaderNavigator: ObservableObject {
     func flush() async {
         saveTask?.cancel()
         guard let positionStore else { return }
-        await positionStore.save(state.location.coreTextPosition, for: bookId)
+        // With the arrival the moves since the last save left, not one read off the
+        // location: a page laid out again reports itself settled, and nobody turned it.
+        await save(state.location.coreTextPosition, to: positionStore)
         await positionStore.flush(for: bookId)
     }
 
@@ -286,13 +294,30 @@ final class ReaderNavigator: ObservableObject {
         sessionStore.move(to: location)
         guard persist, let positionStore else { return }
         saveTask?.cancel()
-        let bookId = bookId
+        note(location.source)
         let position = location.coreTextPosition
         saveTask = Task {
+            // convention-allow: timing-wait debounce: coalesces position saves while the reader moves
             try? await Task.sleep(nanoseconds: debounceInterval)
             guard !Task.isCancelled else { return }
-            await positionStore.save(position, for: bookId)
+            await save(position, to: positionStore)
         }
+    }
+
+    /// A restore and a mode switch put the reader where they already were.
+    private func note(_ source: ReaderLocation.Source?) {
+        switch source {
+        case .jump, .internalLink, .placeholder: unsavedArrival = .chosen
+        case .settledPage, .scrollCommit: if unsavedArrival == .resting { unsavedArrival = .read }
+        // No source: the location the session was made with.
+        case .restored, .modeSwitch, nil: break
+        }
+    }
+
+    private func save(_ position: CoreTextReadingPosition, to positionStore: any ReadingPositionStore) async {
+        let arrival = unsavedArrival
+        unsavedArrival = .resting
+        await positionStore.save(position, for: bookId, arrival: arrival, offsetSpace: offsetSpace)
     }
 
     private func location(

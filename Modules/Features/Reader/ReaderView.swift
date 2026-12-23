@@ -274,6 +274,8 @@ struct ReaderView: View {
     @State var staleTranslatedChapters: Set<Int> = []
     /// AI 查詞's card, and the assistant launch its 繼續問 AI asks for once the card is gone.
     @State var wordLookup: ReaderWordLookupRoute?
+    /// 查字典 (FB-307): the selected word the dictionary sheet is open on.
+    @State var dictionaryLookup: ReaderDictionaryRoute?
     @State var aiLaunchAfterWordLookup: AIReadingLaunch?
     @State var aiCitationTask: Task<Void, Never>?
     /// Whole-book text for the AI features, gathered from the source rather than the layout
@@ -667,7 +669,8 @@ struct ReaderView: View {
         PageViewControllerPagingAdapterDescriptor(
             pageTurnStyle: effectivePageTurnStyle,
             isDoublePageSpread: isDoublePageSpreadActive,
-            pairsOwnSpreads: usesFixedLayoutRenderer
+            pairsOwnSpreads: usesFixedLayoutRenderer,
+            rendersSnapshots: !usesFixedLayoutRenderer
         )
     }
 
@@ -871,7 +874,7 @@ struct ReaderView: View {
             return nil
         }
 
-        let sanitizedURL = RuleEngine.sanitizeExtractedURL(ref.url)
+        let sanitizedURL = OnlineChapterRef.sanitizeExtractedURL(ref.url)
         return dependencies.bookSourceFetcher.loadChapterPackageSync(
             bookId: currentBook.id,
             chapterIndex: chapterIndex,
@@ -1208,18 +1211,27 @@ struct ReaderView: View {
             progressTrace("onPageChanged page=\(newPage) noPosition — the reading position stays")
             return
         }
-        openingRestore.readerSettled(at: settledPosition)
         let newChapter = settledPosition.spineIndex
         let chapterChanged = newChapter != currentChapterIndex
 
         currentChapterIndex = newChapter
-        moveReaderSession(
-            to: settledPosition,
-            source: .settledPage,
-            pageIndex: newPage,
-            totalPages: engine.totalPages,
-            shouldPersist: false
-        )
+        // The page that holds the session's position is where the reader already is: laid
+        // out again (a theme, a font, a chapter loading), not turned to. The position stays
+        // the one held, not this page's start, and is not saved as a page read to: an
+        // unread TXT went to the other devices stamped with this device's index (FB-296).
+        let staysOnPage = readerSessionCoordinator.map { coordinator in
+            let held = coordinator.state.location.coreTextPosition
+            return engine.pageIndex(forSpine: held.spineIndex, charOffset: held.charOffset) == newPage
+        } ?? false
+        if !staysOnPage {
+            moveReaderSession(
+                to: settledPosition,
+                source: .settledPage,
+                pageIndex: newPage,
+                totalPages: engine.totalPages,
+                shouldPersist: false
+            )
+        }
         // The executor showing the saved position delivers the restore. Left owed, a later
         // run of it (`applyInitialProgressIfNeeded`) took the reader back there over every
         // turn made since (feedback #112). It settles once this page change is handled, so
@@ -1296,6 +1308,15 @@ struct ReaderView: View {
             }
         }
 
+        // The page that shows the saved position is where the reader was put, not a page
+        // turned to. A TXT is past `isRestoringPosition` by now, and this saved the page's
+        // start over the offset: a book opened and closed unread went to the other devices
+        // as read here (FB-296).
+        guard deliveredRestore == nil else {
+            progressTrace("onPageChanged skipPersist page=\(newPage) reason=restoreDelivered")
+            return
+        }
+
         guard ReaderProgressSyncPolicy.shouldPersistOnPageChanged(
             isCoreTextReady: epubRenderer.isCoreTextReady,
             totalPages: engine.totalPages,
@@ -1314,6 +1335,10 @@ struct ReaderView: View {
 
         epubRenderer.updateCurrentPosition(globalPage: newPage, engine: engine)
 
+        guard !staysOnPage else {
+            progressTrace("onPageChanged skipPersist page=\(newPage) reason=samePage")
+            return
+        }
         readerSessionCoordinator?.send(.settlePage(
             position: settledPosition,
             pageIndex: newPage,
@@ -1718,21 +1743,23 @@ struct ReaderView: View {
         return title.converted(to: settings.textConversion)
     }
 
-    var ttsNowPlayingBookTitle: String {
+    /// The book's title, or for a book without one the title of the chapter being started:
+    /// the start passes it before it commits that chapter as the one being read.
+    func ttsNowPlayingBookTitle(chapterTitle: String) -> String {
         let title = book?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return title.isEmpty ? activeTTSChapterTitle : title
+        return title.isEmpty ? chapterTitle : title
     }
 
     var ttsNowPlayingAuthor: String {
         book?.author.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    func ttsNowPlayingArtwork() -> UIImage? {
+    func ttsNowPlayingArtwork(bookTitle: String) -> UIImage? {
         if let coverPath = book?.coverImagePath,
            let image = loadTOCStyleCoverImage(filename: coverPath) {
             return image
         }
-        return makeTOCStyleTitleCardArtwork(title: ttsNowPlayingBookTitle)
+        return makeTOCStyleTitleCardArtwork(title: bookTitle)
     }
 
     func loadTOCStyleCoverImage(filename: String) -> UIImage? {
@@ -1812,8 +1839,7 @@ struct ReaderView: View {
                 .navigationBarBackButtonHidden(true)
                 .toolbar { modernToolbarContent }
                 .toolbar(showBars ? .visible : .hidden, for: .navigationBar)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .toolbarColorScheme(readerColorScheme, for: .navigationBar)
+                .readerTopBarBackground(readerColorScheme)
         }
         // What this reader's capsule cover opens, over this reader: another book's narration
         // reopens that book, whose reader takes the narration over (`ReaderView.init`); an
@@ -1862,7 +1888,8 @@ struct ReaderView: View {
     /// and swapping the real page in now would land the whole first layout in
     /// the animation's render pass. See `isHoldingContentForOpeningTransition`.
     private var showsLoadingChrome: Bool {
-        chapters.isEmpty || isHoldingContentForOpeningTransition
+        // 「無法開啟書籍」 replaces the spinner: a TXT that failed to open has no chapters.
+        (chapters.isEmpty && bookOpenFailure == nil) || isHoldingContentForOpeningTransition
     }
 
     /// 「無法開啟書籍」 is on screen. The book has no engine and so nothing to page, scroll
@@ -2255,6 +2282,7 @@ struct ReaderView: View {
                 .zIndex(70)
                 .task(id: toast.id) {
                     do {
+                        // convention-allow: timing-wait how long the bookmark toast stays on screen, a display duration
                         try await Task.sleep(for: ReaderBookmarkToast.displayDuration)
                     } catch {
                         // Cancelled: a newer toast replaced this one, or the reader
@@ -2342,6 +2370,10 @@ struct ReaderView: View {
             readerNavigator?.readerChromeVisibilityDidChange(visible)
             guard !visible else { return }
             showModernBookCard = false
+            // A reopen tapped on the cover belongs to the chrome that is now gone.
+            if modernBookCardPresentation.pendingRoute == .reopen {
+                modernBookCardPresentation.cancel()
+            }
         }
         // The reveal holds while the reading menu or one of the panel's own sheets
         // is over the page — and only then. 目錄 and 設置 used to let it run on
@@ -2670,6 +2702,10 @@ struct ReaderView: View {
             aiLaunch = launch
             showAIAssistantPanel = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .coreTextDictionarySelectionRequested)) { notification in
+            guard let text = notification.userInfo?["text"] as? String else { return }
+            dictionaryLookup = ReaderDictionaryRoute(term: text)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .coreTextTranslateSelectionRequested)) { notification in
             guard let text = notification.userInfo?["text"] as? String else { return }
             readerTranslationSelection = text
@@ -2963,7 +2999,10 @@ struct ReaderView: View {
                         jumpToChapter(index)
                     },
                     onDelete: { deleteBookmarkEntry($0) },
-                    indexesReadText: { ConvertedTextVersions.shared.indexesReadText($0.textVersion, bookId: bookId.uuidString) },
+                    indexesReadText: { $0.indexesReadText(of: bookId) },
+                    unreadableCaption: book?.resolvedPipelineKind == .txt
+                        ? localized("建立在另一台裝置的目錄上，無法跳轉")
+                        : localized("建立在這本書另一版的轉換文字上，無法跳轉"),
                     isPresented: $showBookmarkList
                 )
             }
@@ -3085,6 +3124,9 @@ struct ReaderView: View {
                     translateChapter(position.spineIndex, readingOffset: position.charOffset, force: true)
                 }
             )
+        }
+        .sheet(item: $dictionaryLookup) { route in
+            ReaderDictionarySheet(term: route.term)
         }
         .sheet(item: $wordLookup, onDismiss: {
             // Opened only after the card is gone: two sheets asked for at once, one is dropped.
@@ -3387,6 +3429,23 @@ struct ReaderView: View {
         }
     }
 
+    /// A TXT whose saved position counts in another device's chapter index
+    /// (`TXTIndexIdentities`) opens at its start. The position stays saved as it is until a
+    /// place is read to here.
+    func openAtBookStartKeepingSavedPosition() {
+        let start = CoreTextReadingPosition.chapterStart(0)
+        savedCoreTextRestoreTarget = nil
+        isApplyingCoreTextRestore = false
+        // The session restored that other place before the index was known: scroll mode opens
+        // from it, and a flush on the way to the background would save it as read here.
+        readerSessionCoordinator?.send(.settlePage(position: start, pageIndex: nil, totalPages: nil, persist: false))
+        setCoreTextExternalTarget(start)
+        currentChapterIndex = 0
+        scrollVisibleChapter = 0
+        pendingScrollJumpTarget = nil
+        progressTrace("openAtBookStartKeepingSavedPosition")
+    }
+
     func refreshInitialRestoreState() {
         let fallback = CoreTextReadingPosition(spineIndex: currentChapterIndex, charOffset: 0)
         ensureReaderNavigator(initialPosition: fallback)
@@ -3402,6 +3461,11 @@ struct ReaderView: View {
         // shelf progress, which syncs with the shelf, names the chapter instead (FB-179).
         let position = shelfProgressOpeningPosition() ?? restored.coreTextPosition
         savedCoreTextRestoreTarget = (position.spineIndex, max(0, position.charOffset), position.translationOffset)
+        // The restore is asked for here, before the executor commits the pages it shows on the
+        // way there (the saved chapter's 載入中 page among them). Declared only when the restore
+        // settled (`settleCoreTextRestore`), those commits arrived first, and an open into a
+        // chapter two or more past the start reported G2 every time (YD-HBA2-QUW3, FB-256).
+        declarePositionIntent(for: .restored, target: position)
         setCoreTextExternalTarget(position)
         currentChapterIndex = position.spineIndex
         scrollVisibleChapter = position.spineIndex
@@ -3510,8 +3574,6 @@ struct ReaderView: View {
         )
         ensureChapterReady(chapterIndex: position.spineIndex)
         epubRenderer.updateCurrentPosition(globalPage: page, engine: engine)
-        // A saved place among a module's comment cards has no page until the comments arrive.
-        openingRestore.restoreShown(at: position, shownAs: engine.readingPosition(forPage: page))
         finishCoreTextRestore(restoredSpine: position.spineIndex)
     }
 
@@ -3601,6 +3663,11 @@ struct ReaderView: View {
 
 /// One AI 查詞 card: the selected word, its sentence, and the assistant launch that
 /// 繼續問 AI opens for the same selection.
+struct ReaderDictionaryRoute: Identifiable {
+    let id = UUID()
+    let term: String
+}
+
 struct ReaderWordLookupRoute: Identifiable {
     let id = UUID()
     let term: String

@@ -659,6 +659,22 @@ struct ModernParserBridgeChapterCompatibilityTests {
         #expect(!payload.content.localizedCaseInsensitiveContains("<comment"))
     }
 
+    @Test("An expired chapter login reaches the reader with the source's reason")
+    func chapterLoginFailurePreservesReason() throws {
+        var source = BookSource()
+        source.bookSourceUrl = "https://expired.example"
+        source.ruleContent.content = "<js>throw new Error(JSON.parse(src).detail)</js>"
+        let bridge = ModernParserBridge(source: source)
+        do {
+            _ = try bridge.parseChapterResult(
+                html: #"{"detail":"登录已失效"}"#, baseURL: source.bookSourceUrl, source: source
+            )
+            Issue.record("Expected the chapter rule to report the expired login")
+        } catch FetchError.sourceAPIError(let reason) {
+            #expect(reason.contains("登录已失效"))
+        }
+    }
+
     @Test("chapter JS receives the original response as src")
     func chapterJSReceivesOriginalResponseAsSrc() throws {
         var source = BookSource()
@@ -4546,16 +4562,20 @@ struct DiscoverFilterTests {
     @MainActor
     @Test("reload repairs old hard-coded Fanqie source from saved mode setting")
     func repairsOldHardcodedFanqieSourceFromSavedModeSetting() throws {
-        let repaired = DiscoverViewModel.repairHardcodedDiscoverSource(in: [
+        let repaired = try #require(DiscoverViewModel.repairHardcodedDiscoverSource(in: [
             "发现页类型": "漫画",
             "发现页来源": "番茄",
             "更多设置": [
                 "搜索模式": "漫画",
                 "漫画": "全面漫画"
             ]
-        ])
+        ]))
 
         #expect(repaired["发现页来源"] as? String == "全面漫画")
+        #expect(DiscoverViewModel.repairHardcodedDiscoverSource(in: ["发现页来源": "七猫"]) == nil,
+                "nothing to repair: nil, so reload serializes nothing")
+        #expect(DiscoverViewModel.repairHardcodedDiscoverSource(in: ["发现页来源": "番茄"]) == nil,
+                "番茄 with no other pick stays")
     }
 
     private static func jsonObject(_ json: String) -> [String: Any]? {
