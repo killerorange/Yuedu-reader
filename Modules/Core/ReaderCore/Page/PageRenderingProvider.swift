@@ -91,6 +91,9 @@ protocol StablePositionResolving: AnyObject {
     /// `chapterText` is; nil when the chapter is not laid out.
     func chapterTranslationText(forSpine spineIndex: Int, readingOffset: Int) -> (text: String, readingOffset: Int)?
     func chapterPronunciationHints(forSpine spineIndex: Int) -> [TTSPronunciationHint]
+    /// The paragraphs of `chapterText`, which has nothing between two of them: what tells
+    /// narration where one ends. Empty when the chapter is not laid out.
+    func chapterParagraphRanges(forSpine spineIndex: Int) -> [NSRange]
 
     /// Element id → char offset for one chapter (TOC fragments, EPUB CFI), or
     /// nil when the chapter is not laid out.
@@ -103,6 +106,7 @@ extension StablePositionResolving {
         chapterText(forSpine: spineIndex).map { ($0, readingOffset) }
     }
     func chapterPronunciationHints(forSpine spineIndex: Int) -> [TTSPronunciationHint] { [] }
+    func chapterParagraphRanges(forSpine spineIndex: Int) -> [NSRange] { [] }
     /// Default: engines without in-spine anchors fall back to the spine start.
     func charOffset(forSpine spineIndex: Int, fragment: String) -> Int? { nil }
 }
@@ -130,6 +134,9 @@ protocol ProgressResolving: AnyObject {
     func plainText(forPage page: Int) -> String
     func totalProgress(forSpine spineIndex: Int, charOffset: Int) -> Double
     func position(forProgress progress: Double) -> (spineIndex: Int, charOffset: Int)
+    /// `position(forProgress:)` counted in the chapter's text as it is now, once that is known; nil when
+    /// the reader closed first.
+    func resolvePosition(forProgress progress: Double) async -> (spineIndex: Int, charOffset: Int)?
     func contentMetrics(
         forSpine spineIndex: Int,
         charOffset: Int,
@@ -138,6 +145,10 @@ protocol ProgressResolving: AnyObject {
 }
 
 extension ProgressResolving {
+    func resolvePosition(forProgress progress: Double) async -> (spineIndex: Int, charOffset: Int)? {
+        position(forProgress: progress)
+    }
+
     func contentMetrics(
         forSpine spineIndex: Int,
         charOffset: Int,

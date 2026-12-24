@@ -13,6 +13,11 @@ import Foundation
 ///   legacy string's own characters (對話氣泡, the title's) changed since, or the chapter did;
 /// - none, where it reads nowhere or is too short to tell.
 ///
+/// 對話氣泡 turned on or off since is no shift: its breaks fall inside a highlight too, which its saved
+/// length counts. A place whose excerpt reads, break for break, where it was saved only in the string
+/// with the bubbles the other way (`LegacyText.otherBubbles`) was saved in that one, and is moved from
+/// it (`savedString`).
+///
 /// One whose text the chapter does not hold now is not moved: it ends past the end of the
 /// rebuilt string and its excerpt does not read there to its end (a paid chapter fetched again
 /// without its login, only the preview left). It stays as it was saved, unstamped, and moves once the chapter
@@ -28,9 +33,17 @@ import Foundation
 /// place has nothing but white space after it (the chapter's end, a 段評 card the engine has no
 /// character for) has only its stamp, and moves again once an older build drops it.
 ///
-/// Where it goes wrong: a merged highlight, or one cut at the length limit, made under settings
-/// that moved its text so little that the excerpt still falls inside it, keeps its place, off
-/// by that much. A legacy page excerpt
+/// Where it goes wrong: a highlight made with 對話氣泡 the other way whose excerpt cannot say so, every
+/// break of its text being past the excerpt's length limit and none before its start, or whose text
+/// something else moved too, ends that many characters off, or, on to the chapter's end, stays as it
+/// was saved until the bubbles are turned back; so may one made while the bubbles joined adjacent
+/// utterances the other way (`mergesAdjacent`), whose string is not rebuilt. One whose excerpt is by
+/// chance as many characters from its place as there are breaks before it is taken for one made with
+/// the bubbles the other way: past the limit, where another setting moved it, it ends off by the
+/// breaks inside it; merged, where another setting moved it or it is past the limit, it is off by the
+/// breaks before it. A merged highlight, or one cut at the length
+/// limit, made under settings that moved its text so little that the excerpt still falls inside
+/// it, keeps its place, off by that much. A legacy page excerpt
 /// that reads at its own offset in the engine's text by chance (repeated text) leaves its
 /// bookmark unmoved. A merged highlight made on the engine, its excerpt not at its start, moves
 /// again once an older build drops its stamp, as does one that kept an excerpt that reads nowhere.
@@ -47,13 +60,15 @@ enum LegacyBookmarks {
             return nil
         }
         guard engine.length > 0 else { return nil }
-        let legacyText = legacy.text as NSString
-        let texts = Texts(legacy: legacyText, legacyVisible: VisibleText(legacyText), engine: engine)
+        let texts = Texts(legacy, engine: engine)
+        lazy var otherTexts = legacy.otherBubbles.first.map { Texts($0, engine: engine) }
         var changed = false
         let result = bookmarks.map { bookmark -> Bookmark in
             guard bookmark.position.spineIndex == spine, bookmark.offsetSpace == nil, indexesReadText(bookmark)
             else { return bookmark }
-            switch outcome(of: bookmark, legacy: legacy, texts: texts) {
+            let excerpt = bookmark.excerpt as NSString
+            let savedIn = savedString(of: bookmark, excerpt: excerpt, current: texts, otherBubbles: { otherTexts })
+            switch outcome(of: bookmark, excerpt: excerpt, texts: savedIn) {
             case .moved(let moved):
                 changed = true
                 return moved
@@ -65,17 +80,26 @@ enum LegacyBookmarks {
             case .notInChapter:
                 AppLogger.render("LegacyBookmarks text not in the chapter now; left as saved",
                                  context: ["spine": spine, "offset": bookmark.position.charOffset, "length": bookmark.length,
-                                           "legacy": legacyText.length])
+                                           "legacy": savedIn.legacy.length])
                 return bookmark
             }
         }
         return changed ? result : nil
     }
 
+    /// A string the bookmark may have been saved in, and the engine's text it maps onto.
     private struct Texts {
+        let map: LegacyText
         let legacy: NSString
         let legacyVisible: VisibleText
         let engine: NSString
+
+        init(_ map: LegacyText, engine: NSString) {
+            self.map = map
+            legacy = map.text as NSString
+            legacyVisible = VisibleText(legacy)
+            self.engine = engine
+        }
     }
 
     private enum Outcome {
@@ -91,13 +115,36 @@ enum LegacyBookmarks {
     /// How much of an excerpt is read: enough to tell one place from another.
     private static let readLength = 48
 
-    private static func outcome(of bookmark: Bookmark, legacy: LegacyText, texts: Texts) -> Outcome {
+    /// The string the bookmark was saved in: the one with the bubbles the other way where its excerpt,
+    /// long enough to tell, reads at its very place there, white space for white space, and not in
+    /// `current`; else `current`. A merged highlight's excerpt, its newest selection, reads further on
+    /// inside it, and a selection's past the white space it began with. Only so far for one past the
+    /// length limit: anywhere inside it, another setting moved it, or the other string's breaks did,
+    /// and there is room for either. An excerpt longer than its highlight is the page's opening, kept
+    /// for selected white space (`shift`): where it reads says nothing of the highlight.
+    private static func savedString(of bookmark: Bookmark, excerpt: NSString, current: Texts,
+                                    otherBubbles: () -> Texts?) -> Texts {
+        let saved = bookmark.position.charOffset
+        guard saved >= 0, bookmark.length == 0 || excerpt.length <= bookmark.length,
+              VisibleText.key(of: excerpt, length: evidence).count == evidence else { return current }
+        if saved < current.legacy.length {
+            var room = min(max(0, bookmark.length - excerpt.length), current.legacy.length - saved)
+            if bookmark.excerpt.count >= Bookmark.highlightExcerptLength {
+                room = VisibleText.invisibleRun(in: current.legacy, from: saved, backwards: false, limit: room)
+            }
+            if (saved...saved + room).contains(where: { reads(excerpt, in: current.legacy, at: $0) }) { return current }
+        }
+        guard let other = otherBubbles(), reads(excerpt, in: other.legacy, at: saved) else { return current }
+        return other
+    }
+
+    private static func outcome(of bookmark: Bookmark, excerpt: NSString, texts: Texts) -> Outcome {
+        let legacy = texts.map
         let saved = bookmark.position.charOffset
         let length = bookmark.length
         // A chapter's end (`chapterEnd`) reads the same in both texts, as in `LegacyPosition`.
         guard saved >= 0, saved != CoreTextReadingPosition.chapterEnd(bookmark.position.spineIndex).charOffset
         else { return .stays }
-        let excerpt = bookmark.excerpt as NSString
         if isEnginePlace(bookmark, excerpt: excerpt, in: texts.engine) {
             // An older build wrote the record again without its stamp.
             return .stays
@@ -239,7 +286,7 @@ enum LegacyBookmarks {
     /// highlight across paragraphs reads as the engine's up to the first break only it has.
     private static func reads(_ excerpt: NSString, in text: NSString, at offset: Int) -> Bool {
         let count = excerpt.length
-        guard count > 0, offset + count <= text.length else { return false }
+        guard count > 0, offset <= text.length - count else { return false }
         var shows = false
         for index in 0..<count {
             let expected = VisibleText.folded(excerpt.character(at: index))

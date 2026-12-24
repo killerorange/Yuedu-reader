@@ -668,7 +668,8 @@ extension ReaderView {
         return Double(currentPage) / Double(allPages.count - 1)
     }
 
-    func applyChapterSliderProgress(_ value: Double) {
+    /// Returns once the reader is where `value` says, or another jump took its place.
+    func applyChapterSliderProgress(_ value: Double) async {
         // Scroll mode: round to nearest chapter and go there the way 目錄 does, through the scroll
         // host, which holds the position and enters the chapter's segment. Reslicing the engine
         // directly left the host restoring its old position, and could lay a chapter out in
@@ -684,7 +685,12 @@ extension ReaderView {
             return
         }
         if let engine = epubRenderer.engine, usesCoreTextEPUB {
-            let pos = engine.position(forProgress: value)
+            // As `jumpToTOCEntry` waits for an anchor: the place is known once the chapter's text is.
+            chapterJumpGeneration &+= 1
+            let generation = chapterJumpGeneration
+            // Closed, or another jump came meanwhile, or the reader rebuilt its engine.
+            guard let pos = await engine.resolvePosition(forProgress: value),
+                  generation == chapterJumpGeneration, engine === epubRenderer.engine else { return }
             jumpToChapter(pos.spineIndex, charOffset: pos.charOffset)
             return
         }
@@ -1066,6 +1072,9 @@ extension ReaderView {
         var text = narration.text
         var hints = narration.pronunciationHints
         var offsets = narration.sourceOffsets
+        // `startCharOffset` is a place in the chapter as laid out; everything cut from the
+        // narration below is cut at the same place in the narration.
+        let narrationStart = offsets?.narrationOffset(forSourceOffset: startCharOffset) ?? startCharOffset
         let plan = Self.ttsChapterStartPlan(
             hasNarration: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             isLaidOut: epubRenderer.engine?.chapterPagination(forSpine: chapterIndex, charOffset: 0) != nil,
@@ -1117,6 +1126,7 @@ extension ReaderView {
                         chapterIndex,
                         syncReader: syncReader,
                         startCharOffset: startCharOffset,
+                        narrationStart: narrationStart,
                         request: request
                     )
                     return true
@@ -1131,21 +1141,21 @@ extension ReaderView {
                 break
             }
         }
-        let sliceOffset = startCharOffset > 0 && startCharOffset < (text as NSString).length ? startCharOffset : 0
+        let sliceOffset = narrationStart > 0 && narrationStart < (text as NSString).length ? narrationStart : 0
 
-        if startCharOffset > 0, startCharOffset < (text as NSString).length {
+        if sliceOffset > 0 {
             let nsText = text as NSString
-            text = nsText.substring(from: startCharOffset)
+            text = nsText.substring(from: sliceOffset)
             hints = hints.compactMap { hint in
-                let shifted = NSRange(location: hint.range.location - startCharOffset, length: hint.range.length)
+                let shifted = NSRange(location: hint.range.location - sliceOffset, length: hint.range.length)
                 guard shifted.location >= 0,
                       NSMaxRange(shifted) <= (text as NSString).length
                 else { return nil }
                 return hint.rebased(to: shifted)
             }
             // The engine will report offsets into the slice, so the map has to be slid by
-            // the same amount or every highlight lands `startCharOffset` characters early.
-            offsets = offsets?.droppingNarrationPrefix(startCharOffset)
+            // the same amount or every highlight lands `sliceOffset` characters early.
+            offsets = offsets?.droppingNarrationPrefix(sliceOffset)
         }
 
         let anchor = startCharOffset > 0
@@ -1570,24 +1580,24 @@ extension ReaderView {
         guard spineChapters.indices.contains(chapterIndex) else {
             return TTSNarrationUnit(text: "")
         }
-        // Browser semantics carry their own source ranges. Keep this text in
-        // chapter UTF-16 coordinates; the speech chunker trims spoken chunks.
         if let engine = epubRenderer.engine,
            usesCoreTextEPUB,
            let chapterText = engine.chapterText(forSpine: chapterIndex),
            !chapterText.isEmpty {
+            let (narration, offsets) = TTSNarrationOffsetMap.breakingParagraphs(
+                chapterText,
+                paragraphRanges: engine.chapterParagraphRanges(forSpine: chapterIndex)
+            )
             return TTSNarrationUnit(
-                text: chapterText,
+                text: narration,
                 pronunciationHints: TTSPronunciationAnnotator.hints(
-                    in: chapterText,
-                    authoredHints: engine.chapterPronunciationHints(forSpine: chapterIndex),
+                    in: narration,
+                    authoredHints: engine.chapterPronunciationHints(forSpine: chapterIndex)
+                        .map { $0.rebased(to: offsets.narrationRange(forSourceRange: $0.range)) },
                     lexicons: activePublicationSession?.pronunciationLexicons ?? [],
                     bookLanguage: activePublicationSession?.language
                 ),
-                // Already in chapter UTF-16 coordinates (no narratable cleanup runs on
-                // this branch), so the map is the identity — built the same way rather
-                // than special-cased, so callers never branch on which path produced it.
-                sourceOffsets: TTSNarrationOffsetMap(narration: chapterText, source: chapterText)
+                sourceOffsets: offsets
             )
         }
         let pageText = allPages
