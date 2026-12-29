@@ -98,7 +98,7 @@ struct ReaderView: View {
     @State var showBars = false
     @State var showSettings = false
     /// What 閱讀設定's preview shows, picked as it opens (`openReaderSettings`).
-    @State private var settingsPreviewParagraph: ReaderSettingsParagraph?
+    @State private var settingsPreviewPassage: ReaderSettingsPassage?
     @State private var readerSettingsDeferredPresentation =
         DismissalSequencedPresentation<ReaderSettingsDeferredPresentationRoute>()
     @State private var readerStyleImportRoute: ReaderStyleImportRoute?
@@ -491,15 +491,7 @@ struct ReaderView: View {
     /// was, and a change of appearance moved the symbol without the page).
     func syncActiveThemePreset() {
         let resolution = readerBackgroundResolution
-        var preset: AppearanceThemePreset?
-        if let background = resolution.customBackground {
-            preset = settings.readerBackgroundPreset(for: background)
-        } else if resolution.paintsWithAppearanceTheme {
-            preset = settings.appearanceTheme(
-                for: settings.readerMode,
-                isProActive: subscriptionStore.hasAccess(.readerThemePacks)
-            )
-        }
+        let preset = settings.readerPreset(for: resolution, isProActive: subscriptionStore.hasAccess(.readerThemePacks))
 
         // Order matters: changing the theme recolors the render-settings snapshot, so
         // the preset must already be in place before that happens.
@@ -2833,8 +2825,8 @@ struct ReaderView: View {
                         set: { readerTheme = $0 }
                     ),
                     pageSettings: readerRenderSettings(for: activeReaderDisplayMode),
-                    previewParagraph: settingsPreviewParagraph.flatMap { paragraph in
-                        epubRenderer.engine?.chapterText(forSpine: paragraph.spineIndex).flatMap(paragraph.words)
+                    previewPassage: settingsPreviewPassage.flatMap { passage in
+                        epubRenderer.engine?.chapterText(forSpine: passage.spineIndex).flatMap(passage.words)
                     },
                     readerSafeTop: effectiveReaderSafeTop,
                     readerSafeBottom: effectiveReaderSafeBottom,
@@ -3299,10 +3291,10 @@ struct ReaderView: View {
     }
 
     private func openReaderSettings() {
-        settingsPreviewParagraph = epubRenderer.engine.flatMap { engine in
+        settingsPreviewPassage = epubRenderer.engine.flatMap { engine in
             guard usesCoreTextEPUB, let page = currentPageBookmarkRange,
                   let text = engine.chapterText(forSpine: page.spineIndex) else { return nil }
-            return ReaderSettingsParagraph.first(
+            return ReaderSettingsPassage.starting(
                 on: page, of: text, paragraphs: engine.chapterParagraphRanges(forSpine: page.spineIndex),
                 title: chapterTitle(forSpineIndex: page.spineIndex).converted(to: settings.textConversion))
         }

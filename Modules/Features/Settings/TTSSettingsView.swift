@@ -117,7 +117,7 @@ struct TTSSettingsView: View {
         .navigationTitle(
             selectedSourceIds.isEmpty
                 ? localized("語音朗讀設定")
-                : String(format: localized("已選 %d 個"), selectedSourceIds.count))
+                : String(format: localized("已選 %d 個"), sourceCount(of: selectedSourceIds)))
         .toolbarTitleDisplayMode(.inline)
         .pageBackgroundToolbar(for: .settings)
         .searchable(
@@ -136,7 +136,7 @@ struct TTSSettingsView: View {
             Button(localized("取消"), role: .cancel) {}
             Button(localized("刪除"), role: .destructive) { deleteSources(pendingDeletion) }
         } message: {
-            Text(String(format: localized("確定要刪除 %d 個語音源嗎？"), pendingDeletion.count))
+            Text(String(format: localized("確定要刪除 %d 個語音源嗎？"), sourceCount(of: pendingDeletion)))
         }
         // Outside `.toolbar`, so it and the List share one binding.
         .environment(\.editMode, $editMode)
@@ -230,7 +230,7 @@ struct TTSSettingsView: View {
                 Button {
                     endSelecting()
                 } label: {
-                    Image(systemName: "checkmark")
+                    BarButtonLabel(localized("完成"), systemImage: "checkmark")
                         .font(DSFont.toolbarIcon)
                 }
                 .accessibilityLabel(localized("完成"))
@@ -251,7 +251,7 @@ struct TTSSettingsView: View {
             if !isPushed {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { dismissSettings() } label: {
-                        Image(systemName: "xmark")
+                        BarButtonLabel(localized("關閉"), systemImage: "xmark")
                     }
                     .accessibilityLabel(localized("關閉"))
                 }
@@ -349,35 +349,43 @@ struct TTSSettingsView: View {
     /// While selecting, only what can be selected: the imported sources, which otherwise sit
     /// below the other settings, mostly off screen.
     private var sourceList: some View {
-        // Native multi-select, as the bookshelf: the selection Set drives the system selection
-        // circles and the two-finger drag in edit mode.
-        List(selection: $selectedSourceIds) {
-            if !isSelecting { voiceSettingsSections }
-
-            Section {
-                if filteredSources.isEmpty {
-                    Text(localized("尚無語音源"))
-                        .foregroundStyle(DSColor.textSecondary)
-                        .frame(minHeight: DSLayout.minimumTapTarget)
-                } else {
-                    ForEach(filteredSources) { source in
-                        sourceRow(source)
-                            .tag(source.id)
-                    }
+        Group {
+            // A list of its own in 選取: kept, the rows that moved up to the top drew their
+            // separators from the card's margin, not from the name (iOS 27.3).
+            if isSelecting {
+                // Native multi-select, as the bookshelf: the selection Set drives the system selection
+                // circles and the two-finger drag in edit mode.
+                List(selection: $selectedSourceIds) { importedSourcesSection }
+            } else {
+                GroupedList {
+                    voiceSettingsSections
+                    importedSourcesSection
                 }
-            } header: {
-                Text(localized("已匯入語音源"))
-                    .accessibilityIdentifier("tts_imported_section")
-                    .foregroundStyle(DSColor.textSecondary)
             }
-            .interfaceSectionSurface()
         }
-        // A list of its own in 選取: kept, the rows that moved up to the top drew their
-        // separators from the card's margin, not from the name (iOS 27.3).
-        .id(isSelecting)
         .softScrollEdges()
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+    }
+
+    private var importedSourcesSection: some View {
+        Section {
+            if filteredSources.isEmpty {
+                Text(localized("尚無語音源"))
+                    .foregroundStyle(DSColor.textSecondary)
+                    .frame(minHeight: DSLayout.minimumTapTarget)
+            } else {
+                ForEach(filteredSources) { source in
+                    sourceRow(source)
+                        .tag(source.id)
+                }
+            }
+        } header: {
+            Text(localized("已匯入語音源"))
+                .accessibilityIdentifier("tts_imported_section")
+                .foregroundStyle(DSColor.textSecondary)
+        }
+        .interfaceSectionSurface()
     }
 
     @ViewBuilder
@@ -500,7 +508,7 @@ struct TTSSettingsView: View {
             copySourceJSON(source)
         }
         Button(localized("刪除"), role: .destructive) {
-            deleteSources([source.id])
+            deleteSource(source)
         }
     }
 
@@ -562,7 +570,7 @@ struct TTSSettingsView: View {
             Divider()
 
             Button(role: .destructive) {
-                deleteSources([source.id])
+                deleteSource(source)
             } label: {
                 Label(localized("刪除"), systemImage: "trash")
             }
@@ -601,7 +609,7 @@ struct TTSSettingsView: View {
                     Button {
                         showNetworkImport = false
                     } label: {
-                        Image(systemName: "xmark")
+                        BarButtonLabel(localized("關閉"), systemImage: "xmark")
                     }
                     .accessibilityLabel(localized("關閉"))
                 }
@@ -609,7 +617,7 @@ struct TTSSettingsView: View {
                     Button {
                         Task { await importTTSSources() }
                     } label: {
-                        Image(systemName: "checkmark")
+                        BarButtonLabel(localized("匯入"), systemImage: "checkmark")
                     }
                     .accessibilityLabel(localized("匯入"))
                     .disabled(sourceListURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isImportingSources)
@@ -813,6 +821,21 @@ struct TTSSettingsView: View {
         }
     }
 
+    /// Counts sources, not ids: a pack can give several one `id`, and they are selected and
+    /// deleted together.
+    private func sourceCount(of ids: Set<String>) -> Int {
+        gs.importedTTSSources.count { ids.contains($0.id) }
+    }
+
+    /// 刪除 on one row asks only when others go with it.
+    private func deleteSource(_ source: ImportedTTSSource) {
+        if sourceCount(of: [source.id]) > 1 {
+            confirmDeletion(of: [source.id])
+        } else {
+            deleteSources([source.id])
+        }
+    }
+
     private func confirmDeletion(of ids: Set<String>) {
         pendingDeletion = ids
         showsDeleteConfirm = true
@@ -834,7 +857,7 @@ struct TTSSettingsView: View {
     private func copySourceJSON(_ source: ImportedTTSSource) {
         if let data = try? JSONEncoder().encode(source),
            let string = String(data: data, encoding: .utf8) {
-            UIPasteboard.general.string = string
+            PlatformPasteboard.string = string
             sourceImportMessage = localized("已複製語音源 JSON")
         }
     }
